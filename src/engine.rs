@@ -1,10 +1,11 @@
 use crate::enforcer::{
     apply_process_affinity, foreground_process, is_protected_os_process, list_processes,
-    AffinityOutcome, CoreParkingController, ProcEntry,
+    restore_all_process_affinities, AffinityOutcome, CoreParkingController, ProcEntry,
 };
 use crate::present::{PresentStats, PresentTracker};
 use crate::telemetry::{CpuTracker, GpuSnapshot, GpuTelemetry};
 use crate::topology::{query_display_refresh_hz, AllocationTier, CpuTopology};
+use crate::tray::{TrayBridge, TrayStatusSnapshot, TrayVisualState};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +86,7 @@ impl TelemetryFrame {
         let locked_at_cap =
             p.fps >= target * 0.95 && p.fps <= target * 1.03 && p.frame_time_cv < 0.06;
         let smooth_above_refresh = p.fps >= target * 1.10 && p.one_pct_low_fps >= target * 0.95;
-        let extreme_uncapped_rate = p.fps >= (target * 2.0).max(200.0);
+        let extreme_uncapped_rate = p.fps >= (target * 1.65).max(195.0);
 
         locked_at_cap || smooth_above_refresh || extreme_uncapped_rate
     }
@@ -622,14 +623,24 @@ pub struct ShimEngine {
     cpu: CpuTracker,
     present: Option<PresentTracker>,
     parking: Option<CoreParkingController>,
+    tray: Option<Arc<TrayBridge>>,
     managed: HashMap<u32, ManagedProcess>,
     parked_for_pid: Option<u32>,
     tick_counter: u64,
     cached_refresh_hz: Option<u32>,
+    was_paused: bool,
 }
 
 impl ShimEngine {
     pub fn new(topo: CpuTopology, poll_interval_ms: u64) -> Result<Self> {
+        Self::new_with_tray(topo, poll_interval_ms, None)
+    }
+
+    pub fn new_with_tray(
+        topo: CpuTopology,
+        poll_interval_ms: u64,
+        tray: Option<Arc<TrayBridge>>,
+    ) -> Result<Self> {
         let gpu = GpuTelemetry::init()?;
         let cpu = CpuTracker::new();
         let present = PresentTracker::try_start();
@@ -643,10 +654,12 @@ impl ShimEngine {
             cpu,
             present,
             parking,
+            tray,
             managed: HashMap::new(),
             parked_for_pid: None,
             tick_counter: 0,
             cached_refresh_hz,
+            was_paused: false,
         })
     }
 
@@ -707,6 +720,29 @@ impl ShimEngine {
         self.managed.retain(|pid, _| proc_names.contains_key(pid));
 
         let snap = self.gpu.sample()?;
+        let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
+
+        // Handle manual Force Reset or Paused toggle from the System Tray UI
+        if let Some(tray) = self.tray.clone() {
+            if tray.take_force_reset() {
+                self.shutdown_restore();
+                let _ = restore_all_process_affinities(full_mask);
+                let _ = CoreParkingController::force_unpark_100();
+            }
+
+            let paused_now = tray.is_paused();
+            if paused_now {
+                if !self.was_paused {
+                    self.shutdown_restore();
+                    self.was_paused = true;
+                }
+                self.publish_tray_state(&snap, None, None, true);
+                return Ok(());
+            } else if self.was_paused {
+                self.was_paused = false;
+            }
+        }
+
         let fg = foreground_process();
         let fg_pid = fg.as_ref().map(|f| f.pid);
 
@@ -781,6 +817,7 @@ impl ShimEngine {
         }
 
         let Some(target_pid) = active_target_pid else {
+            self.publish_tray_state(&snap, None, None, false);
             return Ok(());
         };
 
@@ -834,6 +871,17 @@ impl ShimEngine {
                     }
                 }
             }
+            let parked_tier = if self.parked_for_pid == Some(target_pid) {
+                AllocationTier::SingleCcdSmt
+            } else {
+                AllocationTier::FullSystem
+            };
+            self.publish_tray_state(
+                &snap,
+                Some((&exe_name, parked_tier)),
+                present_stats.map(|p| p.fps),
+                false,
+            );
             return Ok(());
         }
 
@@ -897,7 +945,96 @@ impl ShimEngine {
             }
         }
 
+        let current_tier = self
+            .managed
+            .get(&target_pid)
+            .map(|m| m.controller.current_tier())
+            .unwrap_or(AllocationTier::FullSystem);
+        self.publish_tray_state(
+            &snap,
+            Some((&exe_name, current_tier)),
+            present_stats.map(|p| p.fps),
+            false,
+        );
+
         Ok(())
+    }
+
+    fn publish_tray_state(
+        &self,
+        snap: &GpuSnapshot,
+        active_app: Option<(&str, AllocationTier)>,
+        fps: Option<f32>,
+        paused: bool,
+    ) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+
+        let short_gpu = snap
+            .name
+            .strip_prefix("NVIDIA GeForce ")
+            .or_else(|| snap.name.strip_prefix("NVIDIA "))
+            .unwrap_or(&snap.name);
+
+        let fps_suffix = fps
+            .filter(|&f| f >= 5.0)
+            .map(|f| format!(" | {f:.0} FPS"))
+            .unwrap_or_default();
+
+        let gpu_line = format!(
+            "{short_gpu}: {}% | {:.0}W | {}°C{fps_suffix}",
+            snap.gpu_util_pct, snap.power_watts, snap.temp_c
+        );
+
+        let (visual, menu_status_line, tooltip) = if paused {
+            let status = format!(
+                "Paused ({}T Unrestricted)",
+                self.topo.logical_thread_count
+            );
+            let tip = format!("GameShim — {status}\n{gpu_line}");
+            (TrayVisualState::Paused, status, tip)
+        } else if let Some((exe, tier)) = active_app {
+            if tier != AllocationTier::FullSystem {
+                let tier_short = match tier {
+                    AllocationTier::SingleCcdPhysical => format!(
+                        "CCD1 {}C/{}T",
+                        self.topo.thread_capacity_for(tier),
+                        self.topo.thread_capacity_for(tier)
+                    ),
+                    AllocationTier::SingleCcdSmt => format!(
+                        "CCD1 {}T SMT",
+                        self.topo.thread_capacity_for(tier)
+                    ),
+                    AllocationTier::FullSystem => format!("Full {}T", self.topo.logical_thread_count),
+                };
+                let status = format!("Active: {exe} ({tier_short})");
+                let tip = format!("GameShim — {tier_short}\nApp: {exe}\n{gpu_line}");
+                (TrayVisualState::ActiveLocked, status, tip)
+            } else {
+                let status = format!("Full {}T ({exe})", self.topo.logical_thread_count);
+                let tip = format!(
+                    "GameShim — Auto (Full {}T)\n3D: {exe}\n{gpu_line}",
+                    self.topo.logical_thread_count
+                );
+                (TrayVisualState::Monitoring, status, tip)
+            }
+        } else {
+            let status = format!("Auto — Full {}T Ready", self.topo.logical_thread_count);
+            let tip = format!("GameShim — {status}\n{gpu_line}");
+            (TrayVisualState::Monitoring, status, tip)
+        };
+
+        // Refresh tooltip either immediately on visual state change or every ~2s (8 ticks) for wattage/temp
+        let prev = tray.read_snapshot();
+        if prev.visual != visual || self.tick_counter % 8 == 1 {
+            tray.publish_snapshot(TrayStatusSnapshot {
+                visual,
+                menu_status_line,
+                menu_gpu_line: gpu_line,
+                tooltip,
+            });
+        }
     }
 
     fn select_primary_3d_pid(

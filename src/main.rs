@@ -1,8 +1,12 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod engine;
 mod enforcer;
 mod present;
+mod startup;
 mod telemetry;
 mod topology;
+mod tray;
 
 use crate::enforcer::{
     foreground_process, is_protected_os_process, list_processes, restore_all_process_affinities,
@@ -10,17 +14,24 @@ use crate::enforcer::{
 };
 use crate::engine::ShimEngine;
 use crate::present::PresentTracker;
+use crate::startup::{disable_startup, enable_startup, is_startup_enabled, resolve_log_file_path};
 use crate::telemetry::{CpuTracker, GpuTelemetry};
 use crate::topology::{query_display_refresh_hz, AllocationTier, CpuTopology};
+use crate::tray::{is_elevated, relaunch_self_elevated, run_tray_daemon};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tracing_subscriber::fmt::MakeWriter;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE,
+    AllocConsole, AttachConsole, GetConsoleMode, GetStdHandle, SetConsoleMode,
+    ATTACH_PARENT_PROCESS, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE,
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 
@@ -28,12 +39,20 @@ use windows_sys::Win32::System::Console::{
 #[command(
     name = "gameshim",
     version,
-    about = "Zero-configuration dynamic CCD/SMT topology controller driven by live CPU, GPU, and frame-pacing telemetry"
+    about = "Zero-configuration dynamic CCD/SMT topology controller & Windows System Tray daemon"
 )]
 struct Cli {
     /// Telemetry sampling interval in milliseconds (default: 250ms)
     #[arg(long, default_value_t = 250)]
     poll_ms: u64,
+
+    /// Internal flag set after self-elevation via UAC to prevent elevation loops
+    #[arg(long, hide = true)]
+    elevated: bool,
+
+    /// Run in tray mode without requesting Administrator elevation
+    #[arg(long)]
+    no_elevate: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -41,8 +60,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Start the zero-configuration dynamic closed-loop optimizer (default when no subcommand is given)
-    Watch,
+    /// Run silently in the Windows System Tray (default when launched with no arguments)
+    Tray,
+
+    /// Run with a live interactive console window (useful for live benchmark observation)
+    #[command(visible_alias = "watch")]
+    Console,
 
     /// Inspect live CPU CCD topology, display refresh rate, OS core parking, GPU, and active 3D processes
     Status,
@@ -50,12 +73,121 @@ enum Commands {
     /// Safety reset: restore all process affinities to full system threads and OS Core Parking to 100%
     #[command(visible_alias = "unpark")]
     Reset,
+
+    /// Register an elevated Windows Logon Scheduled Task so GameShim starts silently in the tray at boot
+    InstallStartup,
+
+    /// Remove the Windows Logon Scheduled Task
+    UninstallStartup,
+}
+
+#[derive(Clone)]
+struct DualWriterFactory {
+    log_file: Option<Arc<Mutex<File>>>,
+    echo_stdout: bool,
+}
+
+struct DualWriterGuard {
+    log_file: Option<Arc<Mutex<File>>>,
+    echo_stdout: bool,
+}
+
+impl Write for DualWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(f_arc) = &self.log_file {
+            if let Ok(mut f) = f_arc.lock() {
+                let _ = f.write_all(buf);
+            }
+        }
+        if self.echo_stdout {
+            let _ = std::io::stdout().write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f_arc) = &self.log_file {
+            if let Ok(mut f) = f_arc.lock() {
+                let _ = f.flush();
+            }
+        }
+        if self.echo_stdout {
+            let _ = std::io::stdout().flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for DualWriterFactory {
+    type Writer = DualWriterGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        DualWriterGuard {
+            log_file: self.log_file.clone(),
+            echo_stdout: self.echo_stdout,
+        }
+    }
+}
+
+fn open_rolling_log(path: &Path) -> Option<Arc<Mutex<File>>> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > 1_048_576 {
+            let backup = path.with_extension("old.log");
+            let _ = std::fs::rename(path, backup);
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)))
 }
 
 fn main() -> Result<()> {
-    let ansi_enabled = configure_windows_console();
+    // Attach to parent terminal if invoked with CLI arguments (`status`, `reset`, `--help`, etc.)
+    let has_cli_args = std::env::args_os()
+        .skip(1)
+        .any(|a| a != "--elevated" && a != "--no-elevate");
+    let attached_console = if has_cli_args {
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+    } else {
+        false
+    };
+
+    let cli = Cli::parse();
+    let cmd = cli.command.unwrap_or(Commands::Tray);
+
+    // Ensure a console exists if the user explicitly requested `gameshim console`
+    let console_active = if matches!(cmd, Commands::Console) {
+        if !attached_console {
+            unsafe {
+                let _ = AllocConsole();
+            }
+        }
+        let _ = configure_windows_console();
+        true
+    } else if attached_console {
+        let _ = configure_windows_console();
+        true
+    } else {
+        false
+    };
+
+    let log_path = resolve_log_file_path();
+
+    // Auto-elevate in Tray mode if not yet running as Administrator (needed for elevated benchmarks & ETW FPS)
+    if matches!(cmd, Commands::Tray) && !cli.no_elevate && !cli.elevated && !is_elevated() {
+        return relaunch_self_elevated();
+    }
+
+    let writer_factory = DualWriterFactory {
+        log_file: open_rolling_log(&log_path),
+        echo_stdout: console_active,
+    };
+
     tracing_subscriber::fmt()
-        .with_ansi(ansi_enabled)
+        .with_ansi(false)
+        .with_writer(writer_factory)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -63,11 +195,11 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
     let topo = CpuTopology::discover()?;
 
-    match cli.command.unwrap_or(Commands::Watch) {
-        Commands::Watch => {
+    match cmd {
+        Commands::Tray => run_tray_daemon(topo, cli.poll_ms, log_path),
+        Commands::Console => {
             let running = Arc::new(AtomicBool::new(true));
             let r_flag = running.clone();
             ctrlc::set_handler(move || {
@@ -86,6 +218,19 @@ fn main() -> Result<()> {
                 "Safety reset complete: restored {} process(es) to 0x{:016X} and OS Core Parking (CPMAXCORES) to 100%.",
                 count, full_mask
             );
+            Ok(())
+        }
+        Commands::InstallStartup => {
+            let exe = enable_startup()?;
+            println!(
+                "Installed Windows Logon Scheduled Task 'GameShim' (Elevated, Silent Tray) -> {}",
+                exe.display()
+            );
+            Ok(())
+        }
+        Commands::UninstallStartup => {
+            disable_startup()?;
+            println!("Removed Windows Logon Scheduled Task 'GameShim'.");
             Ok(())
         }
     }
@@ -133,7 +278,7 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
         );
     }
 
-    println!("\n=== OS Core Parking ===");
+    println!("\n=== OS Core Parking & Startup ===");
     match CoreParkingController::new().and_then(|c| c.current_parking_bounds_pct()) {
         Ok((min_pct, max_pct)) => println!(
             "Active Scheme Bounds : CPMINCORES = {}% | CPMAXCORES = {}% (Single-CCD anti-cheat fallback = {}%)",
@@ -143,6 +288,14 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
         ),
         Err(e) => println!("Could not query power scheme: {e}"),
     }
+    println!(
+        "Login Auto-Start     : {}",
+        if is_startup_enabled() {
+            "Enabled (Task Scheduler 'GameShim')"
+        } else {
+            "Disabled"
+        }
+    );
 
     println!("\n=== Live Hardware & Process Telemetry ===");
     let mut cpu_tracker = CpuTracker::new();
@@ -229,8 +382,6 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
     Ok(())
 }
 
-/// Enables Virtual Terminal ANSI colors on `conhost.exe` (falling back to plain text if unsupported)
-/// and disables QuickEdit mouse-click selection pauses so clicking the window never freezes telemetry.
 fn configure_windows_console() -> bool {
     unsafe {
         let stdin_h = GetStdHandle(STD_INPUT_HANDLE);

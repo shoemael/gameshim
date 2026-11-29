@@ -1,8 +1,8 @@
 [package]
 name = "gameshim"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
-description = "Zero-configuration dynamic CCD/SMT topology controller driven by live CPU, GPU, and frame-pacing telemetry"
+description = "Zero-configuration dynamic CCD/SMT topology controller & Windows System Tray daemon"
 
 [dependencies]
 anyhow = "1.0"
@@ -14,14 +14,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

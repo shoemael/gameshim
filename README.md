@@ -1,31 +1,39 @@
-# GameShim
+<p align="center">
+  <img src="assets/logo.png" width="160" alt="GameShim Logo" />
+</p>
 
-Zero-configuration, closed-loop CCD/SMT topology controller in Rust for multi-CCD AMD Ryzen & Threadripper workstations paired with NVIDIA GPUs.
+<h1 align="center">GameShim</h1>
 
-`GameShim` requires **no profiles, no TOML rules, and no per-game configuration**. It continuously observes live CPU thread saturation, NVIDIA GPU telemetry (`nvml.dll`), and real-time DirectX frame presentation (`ETW`) to adapt thread placement dynamically as workloads change phases at runtime.
+Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System Tray daemon** in Rust for multi-CCD AMD Ryzen & Threadripper workstations paired with NVIDIA GPUs.
 
-## How It Works
+`GameShim` requires **no profiles, no TOML rules, and no per-game configuration**. It runs silently in the Windows System Tray, continuously observing live CPU thread saturation, NVIDIA GPU telemetry (`nvml.dll`), and real-time DirectX frame presentation (`ETW`) to adapt thread placement dynamically as workloads change phases at runtime.
 
-1. **Topology & Refresh Discovery (`src/topology.rs`)**: Queries Win32 `GetLogicalProcessorInformation` and `EnumDisplaySettingsW` at startup to map L3 cache CCD domains (`SingleCcdPhysical`, `SingleCcdSmt`, `FullSystem`) and active monitor refresh rate (`Hz`).
-2. **Multi-Signal Live Telemetry (`src/telemetry.rs`, `src/present.rs`)**:
-   - **NVML GPU**: P-state (`P0`), SM boost clock, GPU/encoder/decoder utilization, board wattage vs. power limit, per-PID VRAM and SM load.
-   - **Win32 CPU**: Exact per-process active thread equivalents (`GetProcessTimes`) relative to currently assigned core capacity.
-   - **ETW Swapchain Presents**: Real-time `Microsoft-Windows-DXGI` / `D3D9` `Present` intervals for ground-truth FPS, `1% low` FPS, and display refresh-cap (`V-Sync` / `G-Sync` / `Reflex`) detection.
-3. **Closed-Loop Dynamic Controller (`src/engine.rs`)**:
-   - **Leaves full workstation threads open (`FullSystem`)** during desktop work, compiling, shader compilation / asset decompression bursts, pure CPU benchmarks (e.g., *3DMark CPU Profile* or *Time Spy* Stage 3 CPU Physics Test), `120 Hz` refresh-capped games, and GPU-saturated workloads (e.g., *Steel Nomad* at `98%+` GPU load).
-   - **Contracts automatically to `SingleCcdPhysical` (`8C/8T`)** within `1.0s` when an active 3D workload in `P0` is starving the GPU due to cross-CCD / SMT synchronization overhead (e.g., *Time Spy* Graphics Tests 1 & 2).
-   - **Scales up dynamically (`SingleCcdSmt` -> `FullSystem`)** if all 8 physical cores saturate (`>=80%`) with remaining GPU headroom, or immediately releases back to `FullSystem` the instant a process transitions from 3D rendering into heavy CPU loading/shader/physics work.
-4. **Anti-Cheat Fallback & Crash Safety (`src/enforcer.rs`)**: Falls back to focus-scoped Windows `powrprof.dll` (`CPMINCORES`/`CPMAXCORES`) CCD parking when kernel anti-cheats block process handles, restoring `100%` unparked cores on `Alt+Tab`, exit, `Ctrl+C`, or startup recovery.
+## Features
 
-## Usage
+- **Silent Windows System Tray UI (`src/tray.rs`)**:
+  - Multi-DPI tray icon with live visual state indicator (normal 4-CCD emblem when idle/monitoring, **bright green badge** when `CCD1` is actively locked, **amber pause badge** when paused).
+  - Live hover tooltip and context-menu telemetry (`Active App`, `CCD Tier`, `GPU %`, `Watts`, `Temp`, and `FPS`).
+  - One-click **`Dynamic Auto-Optimize`** pause/resume, **`Force Reset All to Full 64T`**, **`Start Automatically at Login (Admin)`** (Task Scheduler logon registration with zero UAC prompt at boot), and **`Open Activity Log (gameshim.log)`**.
+- **Closed-Loop Dynamic Controller (`src/engine.rs`)**:
+  - **Stays on `full_system` (`64T`)** during desktop work, compiling, shader compilation bursts, pure CPU benchmarks (*3DMark CPU Profile*, *Time Spy* Stage 3 CPU Test), smooth `120 Hz`+ gameplay, and GPU-saturated workloads (*Steel Nomad*, *Port Royal*, path-traced *Cyberpunk 2077*).
+  - **Contracts to `single_ccd_physical` (`8C/8T`)** within `1.0s` when an active `P0` 3D workload is starving the GPU due to cross-CCD / SMT overhead (e.g., *Time Spy* Graphics Tests 1 & 2).
+  - **Scales up & releases dynamically**: Steps up to `single_ccd_smt` (`8C/16T`) if all 8 physical cores saturate (`>=80%`) with remaining GPU headroom, and releases immediately back to `64T` when 3D rendering shifts to CPU loading or compute.
+- **Anti-Cheat Fallback & Crash Safety (`src/enforcer.rs`)**: Focus-scoped `powrprof.dll` (`CPMINCORES`/`CPMAXCORES`) CCD parking when kernel anti-cheats block process handles, with startup crash recovery and unconditional `Drop` restoration.
+
+## Quick Start
+
+Double-click **`target\release\gameshim.exe`** (or **`Run-GameShim-Admin.bat`**) — `GameShim` requests UAC elevation once and launches silently into your Windows System Tray. Right-click the tray icon and check **`Start Automatically at Login (Admin)`** to launch automatically at boot with no UAC prompt.
 
 ```powershell
-# Start the zero-config dynamic optimizer (double-click Run-GameShim-Admin.bat for Admin + ETW FPS)
-.\Run-GameShim-Admin.bat
+# Launch silent System Tray daemon (default)
+.\target\release\gameshim.exe
 
-# Inspect live CCD masks, display Hz, NVML GPU state, and active graphics processes
-.\target\release\gameshim.exe status
+# Run with an interactive live console window instead
+.\target\release\gameshim.exe console
+
+# Inspect live topology, display Hz, NVML GPU state, and active graphics processes
+.\target\release\gameshim.exe status | Out-Host
 
 # Safety reset: restore all process affinities and OS core parking to 100%
-.\target\release\gameshim.exe reset
+.\target\release\gameshim.exe reset | Out-Host
 ```
