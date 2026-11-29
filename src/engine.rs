@@ -16,7 +16,7 @@ use tracing::{info, warn};
 const STARVED_TRIGGER_TICKS: u32 = 4; // 1.0s steady starvation window at 250ms poll
 const EVAL_WARMUP_TICKS: u32 = 2; // 0.5s clock/scheduler settle
 const EVAL_SAMPLE_TICKS: u32 = 4; // 1.0s measurement window
-const COOLDOWN_MAX_TICKS: u32 = 24; // 6.0s max quiet time on capped scenes unless load shifts
+const COOLDOWN_BASE_TICKS: u32 = 24; // 6.0s initial cooldown; backs off exponentially (24s -> 90s -> 300s) on steady caps
 
 /// Normalized live telemetry inputs fed into the pure per-process closed-loop state machine.
 #[derive(Debug, Clone, Copy)]
@@ -56,11 +56,13 @@ impl TelemetryFrame {
     }
 
     /// True when the process is executing massive parallel CPU compute across multiple CCDs
-    /// (e.g. shader compilation, asset decompression, or 64-thread physics simulation).
+    /// (e.g. UE5 shader compilation with 3D background UI, asset decompression, or 64T physics).
+    /// Any workload sustaining >1.18x a single CCD's full SMT capacity (~18.9 active threads on 16T CCDs)
+    /// cannot physically fit inside one CCD without starving CPU worker threads.
     pub fn is_heavy_multi_ccd_compute(&self) -> bool {
-        let threshold =
-            (self.total_logical_threads as f32 * 0.42).max(self.ccd_smt_threads as f32 * 1.35);
-        self.active_cpu_threads >= threshold
+        let ccd_overflow = (self.ccd_smt_threads as f32 * 1.18).max(18.5);
+        let sys_fraction = self.total_logical_threads as f32 * 0.42;
+        self.active_cpu_threads >= ccd_overflow.min(sys_fraction.max(ccd_overflow))
     }
 
     /// True when the GPU is already well-fed (`>= 90%` utilization or board power limit).
@@ -71,10 +73,10 @@ impl TelemetryFrame {
     }
 
     /// True when frame delivery already satisfies or exceeds the display's refresh capability:
-    /// 1. Cleanly locked on display refresh (V-Sync / G-Sync / Reflex cap, e.g. ~120 FPS steady),
-    /// 2. Exceeding display refresh with rock-solid 1% lows (`fps >= 1.10x Hz` AND `1% low >= 0.95x Hz`,
+    /// 1. Cleanly locked on display refresh or NVIDIA Reflex cap (`Hz - Hz^2/3600`, e.g. ~116 FPS on 120 Hz),
+    /// 2. Exceeding display refresh with solid 1% lows (`fps >= 1.08x Hz` AND `1% low >= 0.88x reflex_cap`,
     ///    so stuttery high-FPS scenes with poor 1% lows still get optimized!), or
-    /// 3. Extreme uncapped / multi-frame-gen menu rates (`>= 2.0x Hz`, e.g. 240-450+ FPS on a 120 Hz panel).
+    /// 3. Extreme uncapped / multi-frame-gen rates (`>= 1.65x Hz`, e.g. 198-450+ FPS on a 120 Hz panel).
     pub fn is_display_demand_satisfied(&self) -> bool {
         let (Some(hz), Some(p)) = (self.display_refresh_hz, self.present) else {
             return false;
@@ -83,9 +85,11 @@ impl TelemetryFrame {
             return false;
         }
         let target = hz as f32;
-        let locked_at_cap =
-            p.fps >= target * 0.95 && p.fps <= target * 1.03 && p.frame_time_cv < 0.06;
-        let smooth_above_refresh = p.fps >= target * 1.10 && p.one_pct_low_fps >= target * 0.95;
+        let reflex_cap = (target - (target * target) / 3600.0).max(target * 0.90);
+        let locked_at_cap = p.fps >= reflex_cap * 0.985
+            && p.fps <= target * 1.04
+            && (p.frame_time_cv < 0.08 || p.one_pct_low_fps >= reflex_cap * 0.84);
+        let smooth_above_refresh = p.fps >= target * 1.08 && p.one_pct_low_fps >= reflex_cap * 0.88;
         let extreme_uncapped_rate = p.fps >= (target * 1.65).max(195.0);
 
         locked_at_cap || smooth_above_refresh || extreme_uncapped_rate
@@ -223,6 +227,28 @@ pub enum ControlDecision {
 pub struct ProcessController {
     current_tier: AllocationTier,
     stage: ControlStage,
+    no_gain_streak: u32,
+    last_no_gain_anchor: Option<WindowAverage>,
+}
+
+fn cooldown_ticks_for_streak(streak: u32) -> u32 {
+    match streak {
+        0 | 1 => COOLDOWN_BASE_TICKS,       // 6s
+        2 => COOLDOWN_BASE_TICKS * 4,       // 24s
+        3 => COOLDOWN_BASE_TICKS * 15,      // 90s
+        _ => COOLDOWN_BASE_TICKS * 50,      // 300s (5m) until scene load shifts
+    }
+}
+
+fn scene_shifted_from_anchor(frame: &TelemetryFrame, anchor: &WindowAverage) -> bool {
+    let power_shifted =
+        (frame.power_watts - anchor.power_watts).abs() >= (anchor.power_watts * 0.18).max(25.0);
+    let util_shifted = (frame.gpu_util_pct as f32 - anchor.gpu_util_pct).abs() >= 15.0;
+    let fps_shifted = match (frame.present, anchor.fps) {
+        (Some(cur), Some(anc)) => (cur.fps - anc).abs() >= (anc * 0.18).max(10.0),
+        _ => false,
+    };
+    power_shifted || util_shifted || fps_shifted
 }
 
 impl ProcessController {
@@ -232,6 +258,8 @@ impl ProcessController {
             stage: ControlStage::MonitoringFull {
                 acc: WindowAccumulator::default(),
             },
+            no_gain_streak: 0,
+            last_no_gain_anchor: None,
         }
     }
 
@@ -242,6 +270,16 @@ impl ProcessController {
     pub fn step(&mut self, frame: &TelemetryFrame) -> ControlDecision {
         match &mut self.stage {
             ControlStage::MonitoringFull { acc } => {
+                if !frame.is_active_3d_demand() {
+                    self.no_gain_streak = 0;
+                    self.last_no_gain_anchor = None;
+                } else if let Some(prev_anchor) = &self.last_no_gain_anchor {
+                    if scene_shifted_from_anchor(frame, prev_anchor) {
+                        self.no_gain_streak = 0;
+                        self.last_no_gain_anchor = None;
+                    }
+                }
+
                 let eligible_starved = frame.is_active_3d_demand()
                     && !frame.is_heavy_multi_ccd_compute()
                     && !frame.is_gpu_saturated()
@@ -352,6 +390,8 @@ impl ProcessController {
                     }
 
                     if improved_over(&phys, &base, 1.04, 5.0) {
+                        self.no_gain_streak = 0;
+                        self.last_no_gain_anchor = None;
                         let summary = format_lock_summary(&base, &phys, None);
                         self.current_tier = AllocationTier::SingleCcdPhysical;
                         self.stage = ControlStage::LockedActive {
@@ -365,13 +405,16 @@ impl ProcessController {
                             summary,
                         };
                     } else {
+                        self.no_gain_streak = self.no_gain_streak.saturating_add(1);
+                        self.last_no_gain_anchor = Some(base);
+                        let cooldown_ticks = cooldown_ticks_for_streak(self.no_gain_streak);
                         let reason = format!(
                             "No throughput gain on single_ccd_physical ({:.0}W vs {:.0}W baseline) -> restoring full_system",
                             phys.power_watts, base.power_watts
                         );
                         self.current_tier = AllocationTier::FullSystem;
                         self.stage = ControlStage::CooldownFull {
-                            remaining_ticks: COOLDOWN_MAX_TICKS,
+                            remaining_ticks: cooldown_ticks,
                             anchor: base,
                         };
                         return ControlDecision::Transition {
@@ -430,6 +473,8 @@ impl ProcessController {
                     };
 
                     if improved_over(&best_avg, &base, 1.04, 5.0) {
+                        self.no_gain_streak = 0;
+                        self.last_no_gain_anchor = None;
                         let summary = format_lock_summary(&base, &best_avg, note);
                         self.current_tier = best_tier;
                         self.stage = ControlStage::LockedActive {
@@ -443,9 +488,12 @@ impl ProcessController {
                             summary,
                         };
                     } else {
+                        self.no_gain_streak = self.no_gain_streak.saturating_add(1);
+                        self.last_no_gain_anchor = Some(base);
+                        let cooldown_ticks = cooldown_ticks_for_streak(self.no_gain_streak);
                         self.current_tier = AllocationTier::FullSystem;
                         self.stage = ControlStage::CooldownFull {
-                            remaining_ticks: COOLDOWN_MAX_TICKS,
+                            remaining_ticks: cooldown_ticks,
                             anchor: base,
                         };
                         return ControlDecision::Transition {
@@ -494,8 +542,10 @@ impl ProcessController {
                 }
                 *low_3d_ticks = 0;
 
-                // 2. Dynamic scale-up: if locked on physical-only (8C/8T) and gameplay enters a thread-saturated
-                // scene (>=88% of 8 cores while GPU util drops <82%), probe SingleCcdSmt dynamically.
+                // 2. Dynamic scale-up:
+                //    - From physical-only (8C/8T) -> SingleCcdSmt (8C/16T) when >=88% saturated & GPU <82%.
+                //    - From SingleCcdSmt (8C/16T) -> FullSystem (64T) when >=92% of 16 threads saturate & GPU <65%
+                //      (e.g. mid-game UE5 shader/world-partition streaming burst while 3D rendering continues).
                 if locked_tier == AllocationTier::SingleCcdPhysical
                     && frame.ccd_smt_threads > frame.ccd_phys_cores
                     && core_sat >= 0.88
@@ -529,6 +579,26 @@ impl ProcessController {
                             ),
                         };
                     }
+                } else if locked_tier == AllocationTier::SingleCcdSmt
+                    && core_sat >= 0.92
+                    && frame.gpu_util_pct < 65
+                {
+                    *smt_pressure_ticks += 1;
+                    if *smt_pressure_ticks >= 8 {
+                        self.current_tier = AllocationTier::FullSystem;
+                        self.stage = ControlStage::MonitoringFull {
+                            acc: WindowAccumulator::default(),
+                        };
+                        return ControlDecision::Transition {
+                            to: AllocationTier::FullSystem,
+                            reason: format!(
+                                "Assigned {} CCD threads saturated ({:.0}%) with GPU at {}% -> expanding to full_system",
+                                frame.ccd_smt_threads,
+                                core_sat * 100.0,
+                                frame.gpu_util_pct
+                            ),
+                        };
+                    }
                 } else {
                     *smt_pressure_ticks = 0;
                 }
@@ -540,21 +610,14 @@ impl ProcessController {
                 remaining_ticks,
                 anchor,
             } => {
-                let power_shifted = (frame.power_watts - anchor.power_watts).abs()
-                    >= (anchor.power_watts * 0.18).max(25.0);
-                let util_shifted =
-                    (frame.gpu_util_pct as f32 - anchor.gpu_util_pct).abs() >= 15.0;
-                let fps_shifted = match (frame.present, anchor.fps) {
-                    (Some(cur), Some(anc)) => (cur.fps - anc).abs() >= (anc * 0.18).max(10.0),
-                    _ => false,
-                };
-
-                if *remaining_ticks == 0
-                    || !frame.is_active_3d_demand()
-                    || power_shifted
-                    || util_shifted
-                    || fps_shifted
-                {
+                let shifted = scene_shifted_from_anchor(frame, anchor);
+                if !frame.is_active_3d_demand() || shifted {
+                    self.no_gain_streak = 0;
+                    self.last_no_gain_anchor = None;
+                    self.stage = ControlStage::MonitoringFull {
+                        acc: WindowAccumulator::default(),
+                    };
+                } else if *remaining_ticks == 0 {
                     self.stage = ControlStage::MonitoringFull {
                         acc: WindowAccumulator::default(),
                     };
@@ -595,6 +658,15 @@ fn improved_over(
     min_ratio: f32,
     min_util_delta: f32,
 ) -> bool {
+    // Reject phantom UI/loading FPS rises where squeezing threads starved GPU work submission
+    // (e.g. board power collapsing >15% AND GPU utilization dropping >=12 points).
+    if reference.power_watts > 50.0
+        && candidate.power_watts < reference.power_watts * 0.85
+        && candidate.gpu_util_pct + 12.0 <= reference.gpu_util_pct
+    {
+        return false;
+    }
+
     if let (Some(cand_fps), Some(ref_fps)) = (candidate.fps, reference.fps) {
         if ref_fps > 5.0 && cand_fps >= ref_fps * min_ratio {
             return true;
@@ -1119,7 +1191,7 @@ mod tests {
             enc_dec_util_pct: 0,
             power_watts: 265.0,
             power_limit_watts: 575.0,
-            active_cpu_threads: 19.5,
+            active_cpu_threads: 8.5,
             total_logical_threads: 64,
             ccd_phys_cores: 8,
             ccd_smt_threads: 16,
@@ -1440,5 +1512,140 @@ mod tests {
             reverted,
             "Should revert to FullSystem when 60 FPS cap shows zero gain"
         );
+    }
+
+    #[test]
+    fn leaves_ue5_animated_shader_compile_unrestricted_while_optimizing_17t_dx11_games() {
+        let mut ctrl = ProcessController::new();
+
+        // 1. Borderlands 4 animated 3D shader pre-compile: 76% GPU, 348W, 22.6 CPU threads (>18.88 CCD overflow)
+        let mut bl4_shader_screen = base_7970x_frame();
+        bl4_shader_screen.gpu_util_pct = 76;
+        bl4_shader_screen.power_watts = 348.0;
+        bl4_shader_screen.active_cpu_threads = 22.6;
+        bl4_shader_screen.present = Some(PresentStats {
+            fps: 92.5,
+            one_pct_low_fps: 36.6,
+            frame_time_cv: 0.28,
+        });
+        for _ in 0..8 {
+            assert_eq!(
+                ctrl.step(&bl4_shader_screen),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
+        }
+
+        // 2. Fire Strike Ultra GT1: 74% GPU, 280W, 17.6 CPU threads (<18.88) -> MUST still trigger!
+        let mut fire_strike_gt1 = base_7970x_frame();
+        fire_strike_gt1.gpu_util_pct = 74;
+        fire_strike_gt1.power_watts = 280.0;
+        fire_strike_gt1.active_cpu_threads = 17.6;
+        fire_strike_gt1.present = Some(PresentStats {
+            fps: 86.8,
+            one_pct_low_fps: 35.9,
+            frame_time_cv: 0.26,
+        });
+        let mut triggered = false;
+        for _ in 0..4 {
+            if let ControlDecision::Transition { to, .. } = ctrl.step(&fire_strike_gt1) {
+                assert_eq!(to, AllocationTier::SingleCcdPhysical);
+                triggered = true;
+            }
+        }
+        assert!(triggered, "17.6-thread DX11 game must remain eligible for single-CCD optimization");
+
+        // 3. Reject phantom UI FPS gains where GPU wattage collapses >15% & util drops >=12 pts (348W -> 250W, 76% -> 57%)
+        let base_avg = WindowAverage {
+            power_watts: 348.0,
+            gpu_util_pct: 76.0,
+            active_threads: 17.0,
+            fps: Some(92.5),
+            one_pct_low_fps: Some(36.6),
+        };
+        let choked_avg = WindowAverage {
+            power_watts: 250.0,
+            gpu_util_pct: 57.0,
+            active_threads: 7.8,
+            fps: Some(109.4),
+            one_pct_low_fps: Some(69.4),
+        };
+        assert!(!improved_over(&choked_avg, &base_avg, 1.04, 5.0));
+    }
+
+    #[test]
+    fn backs_off_exponentially_on_60fps_cutscene_and_wakes_immediately_on_scene_shift() {
+        let mut ctrl = ProcessController::new();
+        let mut cutscene_60 = base_7970x_frame();
+        cutscene_60.gpu_util_pct = 48;
+        cutscene_60.power_watts = 240.0;
+        cutscene_60.active_cpu_threads = 5.0;
+        cutscene_60.present = Some(PresentStats {
+            fps: 60.0,
+            one_pct_low_fps: 57.5,
+            frame_time_cv: 0.02,
+        });
+
+        // Simulate 180 seconds (720 ticks at 250ms) of a 3-minute 60 FPS cutscene.
+        // Without backoff this probed ~21 times; with exponential backoff (6s -> 24s -> 90s -> 300s) it probes <=4 times!
+        let mut probe_count = 0;
+        for _ in 0..720 {
+            if let ControlDecision::Transition {
+                to: AllocationTier::SingleCcdPhysical,
+                ..
+            } = ctrl.step(&cutscene_60)
+            {
+                probe_count += 1;
+            }
+        }
+        assert!(
+            probe_count >= 1 && probe_count <= 4,
+            "Expected exponential backoff (<=4 probes in 3m cutscene), got {probe_count}"
+        );
+
+        // The instant the cutscene ends and real gameplay begins (40.5 FPS, 245W -> FPS shift >18%),
+        // CooldownFull wakes immediately and optimizes within 1.25s (5 ticks)!
+        let mut gameplay_starved = cutscene_60;
+        gameplay_starved.gpu_util_pct = 72;
+        gameplay_starved.power_watts = 245.0;
+        gameplay_starved.active_cpu_threads = 9.7;
+        gameplay_starved.present = Some(PresentStats {
+            fps: 40.5,
+            one_pct_low_fps: 18.7,
+            frame_time_cv: 0.25,
+        });
+        let mut woke_and_probed = false;
+        for _ in 0..6 {
+            if let ControlDecision::Transition {
+                to: AllocationTier::SingleCcdPhysical,
+                ..
+            } = ctrl.step(&gameplay_starved)
+            {
+                woke_and_probed = true;
+            }
+        }
+        assert!(woke_and_probed, "Cooldown must wake immediately when cutscene transitions to starved gameplay");
+    }
+
+    #[test]
+    fn recognizes_nvidia_reflex_116fps_cap_on_120hz_display() {
+        let mut ctrl = ProcessController::new();
+
+        // Borderlands 4 with Reflex + MFG on 120 Hz monitor (~115.8 FPS cap, 100.6 1% low, 80% GPU)
+        let mut reflex_capped = base_7970x_frame();
+        reflex_capped.gpu_util_pct = 80;
+        reflex_capped.power_watts = 289.0;
+        reflex_capped.active_cpu_threads = 7.1;
+        reflex_capped.present = Some(PresentStats {
+            fps: 115.8,
+            one_pct_low_fps: 100.6,
+            frame_time_cv: 0.09,
+        });
+        for _ in 0..8 {
+            assert_eq!(
+                ctrl.step(&reflex_capped),
+                ControlDecision::Hold(AllocationTier::FullSystem),
+                "NVIDIA Reflex ~116 FPS cap on 120 Hz display already meets panel demand"
+            );
+        }
     }
 }
