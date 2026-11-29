@@ -10,5 +10,6 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
-"%~dp0target\release\gameshim.exe" %*
+copy /Y "%~dp0target\release\gameshim.exe" "%~dp0target\release\gameshim-live.exe" >nul
+"%~dp0target\release\gameshim-live.exe" %*
 pause

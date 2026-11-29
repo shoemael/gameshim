@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-const STARVED_TRIGGER_TICKS: u32 = 4; // 1.0s at 250ms poll
+const STARVED_TRIGGER_TICKS: u32 = 4; // 1.0s steady starvation window at 250ms poll
 const EVAL_WARMUP_TICKS: u32 = 2; // 0.5s clock/scheduler settle
 const EVAL_SAMPLE_TICKS: u32 = 4; // 1.0s measurement window
-const COOLDOWN_MAX_TICKS: u32 = 24; // 6.0s max quiet time on capped menus unless scene shifts
+const COOLDOWN_MAX_TICKS: u32 = 24; // 6.0s max quiet time on capped scenes unless load shifts
 
 /// Normalized live telemetry inputs fed into the pure per-process closed-loop state machine.
 #[derive(Debug, Clone, Copy)]
@@ -35,8 +35,9 @@ pub struct TelemetryFrame {
 }
 
 impl TelemetryFrame {
-    /// True when the GPU is actively executing a real 3D graphics workload in P0 boost state
-    /// (excludes desktop idle, video playback/encode, and pure CPU benchmarks like Time Spy CPU Test).
+    /// True when the GPU is actively executing a sustained 3D graphics workload in P0 boost state.
+    /// Requires BOTH meaningful SM utilization (>=20%) AND active 3D board power (>=28% TDP when reported),
+    /// filtering out lightweight 2D/UI menus (~135-145W on a 575W GPU) and post-scene idle coast-downs (<20% util).
     pub fn is_active_3d_demand(&self) -> bool {
         if !self.is_p0 || self.sm_clock_mhz < 1500 {
             return false;
@@ -44,16 +45,20 @@ impl TelemetryFrame {
         if self.enc_dec_util_pct > self.gpu_util_pct {
             return false;
         }
-        let significant_util = self.gpu_util_pct >= 18;
-        let significant_power =
-            self.power_limit_watts > 10.0 && self.power_watts >= self.power_limit_watts * 0.28;
-        significant_util || significant_power
+        let util_ok = self.gpu_util_pct >= 20;
+        let power_ok = if self.power_limit_watts > 10.0 {
+            self.power_watts >= self.power_limit_watts * 0.28
+        } else {
+            true
+        };
+        util_ok && power_ok
     }
 
     /// True when the process is executing massive parallel CPU compute across multiple CCDs
     /// (e.g. shader compilation, asset decompression, or 64-thread physics simulation).
     pub fn is_heavy_multi_ccd_compute(&self) -> bool {
-        let threshold = (self.total_logical_threads as f32 * 0.42).max(self.ccd_smt_threads as f32 * 1.35);
+        let threshold =
+            (self.total_logical_threads as f32 * 0.42).max(self.ccd_smt_threads as f32 * 1.35);
         self.active_cpu_threads >= threshold
     }
 
@@ -64,8 +69,12 @@ impl TelemetryFrame {
         self.gpu_util_pct >= 90 || power_sat
     }
 
-    /// True when rendered FPS is cleanly sitting against the display refresh rate cap (V-Sync / G-Sync / Reflex).
-    pub fn is_at_display_refresh_cap(&self) -> bool {
+    /// True when frame delivery already satisfies or exceeds the display's refresh capability:
+    /// 1. Cleanly locked on display refresh (V-Sync / G-Sync / Reflex cap, e.g. ~120 FPS steady),
+    /// 2. Exceeding display refresh with rock-solid 1% lows (`fps >= 1.10x Hz` AND `1% low >= 0.95x Hz`,
+    ///    so stuttery high-FPS scenes with poor 1% lows still get optimized!), or
+    /// 3. Extreme uncapped / multi-frame-gen menu rates (`>= 2.0x Hz`, e.g. 240-450+ FPS on a 120 Hz panel).
+    pub fn is_display_demand_satisfied(&self) -> bool {
         let (Some(hz), Some(p)) = (self.display_refresh_hz, self.present) else {
             return false;
         };
@@ -73,13 +82,22 @@ impl TelemetryFrame {
             return false;
         }
         let target = hz as f32;
-        p.fps >= target * 0.95 && p.fps <= target * 1.03 && p.frame_time_cv < 0.06
+        let locked_at_cap =
+            p.fps >= target * 0.95 && p.fps <= target * 1.03 && p.frame_time_cv < 0.06;
+        let smooth_above_refresh = p.fps >= target * 1.10 && p.one_pct_low_fps >= target * 0.95;
+        let extreme_uncapped_rate = p.fps >= (target * 2.0).max(200.0);
+
+        locked_at_cap || smooth_above_refresh || extreme_uncapped_rate
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct WindowAccumulator {
     ticks: u32,
+    first_util_pct: u32,
+    last_util_pct: u32,
+    first_power_watts: f32,
+    last_power_watts: f32,
     power_sum: f32,
     util_sum: f32,
     threads_sum: f32,
@@ -99,6 +117,13 @@ struct WindowAverage {
 
 impl WindowAccumulator {
     fn record(&mut self, frame: &TelemetryFrame) {
+        if self.ticks == 0 {
+            self.first_util_pct = frame.gpu_util_pct;
+            self.first_power_watts = frame.power_watts;
+        }
+        self.last_util_pct = frame.gpu_util_pct;
+        self.last_power_watts = frame.power_watts;
+
         self.ticks += 1;
         self.power_sum += frame.power_watts;
         self.util_sum += frame.gpu_util_pct as f32;
@@ -114,6 +139,19 @@ impl WindowAccumulator {
 
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Detects a falling-edge "coast-down cliff" (e.g. exiting 550W gameplay onto a pause/results screen
+    /// where SM utilization drops rapidly while averaged board power coasts down over ~1s).
+    fn is_coasting_down_cliff(&self) -> bool {
+        if self.ticks < 2 {
+            return false;
+        }
+        let util_cliff = self.first_util_pct >= self.last_util_pct.saturating_add(18)
+            || (self.last_util_pct < 24 && self.first_util_pct >= 32);
+        let power_cliff =
+            self.first_power_watts > 50.0 && self.last_power_watts < self.first_power_watts * 0.80;
+        util_cliff || power_cliff
     }
 
     fn average(&self) -> WindowAverage {
@@ -173,6 +211,10 @@ pub enum ControlDecision {
         to: AllocationTier,
         reason: String,
     },
+    Locked {
+        tier: AllocationTier,
+        summary: String,
+    },
 }
 
 /// Pure per-process closed-loop topology controller.
@@ -202,7 +244,7 @@ impl ProcessController {
                 let eligible_starved = frame.is_active_3d_demand()
                     && !frame.is_heavy_multi_ccd_compute()
                     && !frame.is_gpu_saturated()
-                    && !frame.is_at_display_refresh_cap()
+                    && !frame.is_display_demand_satisfied()
                     && frame.active_cpu_threads >= 0.8;
 
                 if !eligible_starved {
@@ -212,6 +254,13 @@ impl ProcessController {
 
                 acc.record(frame);
                 if acc.ticks >= STARVED_TRIGGER_TICKS {
+                    // Reject menu/fade-out coast-down cliffs and re-seed from current frame if load settles.
+                    if acc.is_coasting_down_cliff() {
+                        acc.reset();
+                        acc.record(frame);
+                        return ControlDecision::Hold(AllocationTier::FullSystem);
+                    }
+
                     let baseline = acc.average();
                     let fps_desc = match (baseline.fps, baseline.one_pct_low_fps) {
                         (Some(f), Some(low)) => format!(", {f:.1} FPS / {low:.1} 1% low"),
@@ -256,7 +305,8 @@ impl ProcessController {
                         };
                         return ControlDecision::Transition {
                             to: AllocationTier::FullSystem,
-                            reason: "3D demand ended during evaluation -> restoring full_system".into(),
+                            reason: "3D demand ended during evaluation -> restoring full_system"
+                                .into(),
                         };
                     }
                     return ControlDecision::Hold(AllocationTier::SingleCcdPhysical);
@@ -301,6 +351,7 @@ impl ProcessController {
                     }
 
                     if improved_over(&phys, &base, 1.04, 5.0) {
+                        let summary = format_lock_summary(&base, &phys, None);
                         self.current_tier = AllocationTier::SingleCcdPhysical;
                         self.stage = ControlStage::LockedActive {
                             tier: AllocationTier::SingleCcdPhysical,
@@ -308,11 +359,10 @@ impl ProcessController {
                             smt_pressure_ticks: 0,
                             baseline: base,
                         };
-                        debug!(
-                            "Locked single_ccd_physical ({:.0}% -> {:.0}% GPU util, {:.0}W -> {:.0}W)",
-                            base.gpu_util_pct, phys.gpu_util_pct, base.power_watts, phys.power_watts
-                        );
-                        return ControlDecision::Hold(AllocationTier::SingleCcdPhysical);
+                        return ControlDecision::Locked {
+                            tier: AllocationTier::SingleCcdPhysical,
+                            summary,
+                        };
                     } else {
                         let reason = format!(
                             "No throughput gain on single_ccd_physical ({:.0}W vs {:.0}W baseline) -> restoring full_system",
@@ -349,7 +399,8 @@ impl ProcessController {
                         };
                         return ControlDecision::Transition {
                             to: AllocationTier::FullSystem,
-                            reason: "3D demand ended during SMT evaluation -> restoring full_system".into(),
+                            reason: "3D demand ended during SMT evaluation -> restoring full_system"
+                                .into(),
                         };
                     }
                     return ControlDecision::Hold(AllocationTier::SingleCcdSmt);
@@ -367,14 +418,18 @@ impl ProcessController {
                     let phys_avg = *phys;
 
                     // Require SMT to beat Physical-only by >=3% to justify enabling sibling threads.
-                    let (best_tier, best_avg) = if improved_over(&smt, &phys_avg, 1.03, 4.0) {
-                        (AllocationTier::SingleCcdSmt, smt)
+                    let (best_tier, best_avg, note) = if improved_over(&smt, &phys_avg, 1.03, 4.0) {
+                        (AllocationTier::SingleCcdSmt, smt, Some("SMT outperformed physical-only"))
                     } else {
-                        (AllocationTier::SingleCcdPhysical, phys_avg)
+                        (
+                            AllocationTier::SingleCcdPhysical,
+                            phys_avg,
+                            Some("physical-only beat SMT"),
+                        )
                     };
 
                     if improved_over(&best_avg, &base, 1.04, 5.0) {
-                        let prev = self.current_tier;
+                        let summary = format_lock_summary(&base, &best_avg, note);
                         self.current_tier = best_tier;
                         self.stage = ControlStage::LockedActive {
                             tier: best_tier,
@@ -382,16 +437,10 @@ impl ProcessController {
                             smt_pressure_ticks: 0,
                             baseline: base,
                         };
-                        if best_tier != prev {
-                            return ControlDecision::Transition {
-                                to: best_tier,
-                                reason: format!(
-                                    "Selected {best_tier} ({:.0}% GPU util, {:.0}W vs {:.0}W SMT)",
-                                    best_avg.gpu_util_pct, best_avg.power_watts, smt.power_watts
-                                ),
-                            };
-                        }
-                        return ControlDecision::Hold(best_tier);
+                        return ControlDecision::Locked {
+                            tier: best_tier,
+                            summary,
+                        };
                     } else {
                         self.current_tier = AllocationTier::FullSystem;
                         self.stage = ControlStage::CooldownFull {
@@ -515,6 +564,28 @@ impl ProcessController {
             }
         }
     }
+}
+
+fn format_lock_summary(
+    base: &WindowAverage,
+    winner: &WindowAverage,
+    note: Option<&str>,
+) -> String {
+    let fps_part = match (base.fps, winner.fps, winner.one_pct_low_fps) {
+        (Some(bf), Some(wf), Some(wlow)) => {
+            format!(", {bf:.1} -> {wf:.1} FPS ({wlow:.1} 1% low)")
+        }
+        (None, Some(wf), Some(wlow)) => {
+            format!(", {wf:.1} FPS ({wlow:.1} 1% low)")
+        }
+        (Some(bf), Some(wf), None) => format!(", {bf:.1} -> {wf:.1} FPS"),
+        _ => String::new(),
+    };
+    let prefix = note.map(|n| format!("{n} | ")).unwrap_or_default();
+    format!(
+        "{prefix}GPU {:.0}% -> {:.0}%, {:.0}W -> {:.0}W{fps_part}",
+        base.gpu_util_pct, winner.gpu_util_pct, base.power_watts, winner.power_watts
+    )
 }
 
 fn improved_over(
@@ -675,10 +746,13 @@ impl ShimEngine {
         }
 
         // Identify the single primary active 3D workload (if any) across graphics-context processes.
-        let active_target_pid = self.select_primary_3d_pid(&snap, &proc_names, &cpu_threads, fg.as_ref());
+        let active_target_pid =
+            self.select_primary_3d_pid(&snap, &proc_names, &cpu_threads, fg.as_ref());
 
         let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
-        let ccd_phys_cores = self.topo.thread_capacity_for(AllocationTier::SingleCcdPhysical);
+        let ccd_phys_cores = self
+            .topo
+            .thread_capacity_for(AllocationTier::SingleCcdPhysical);
         let ccd_smt_threads = self.topo.thread_capacity_for(AllocationTier::SingleCcdSmt);
 
         // First, release any previously constrained process that is no longer the primary 3D target.
@@ -736,11 +810,14 @@ impl ShimEngine {
             present: present_stats,
         };
 
-        let entry = self.managed.entry(target_pid).or_insert_with(|| ManagedProcess {
-            exe_name: exe_name.clone(),
-            controller: ProcessController::new(),
-            handle_denied: false,
-        });
+        let entry = self
+            .managed
+            .entry(target_pid)
+            .or_insert_with(|| ManagedProcess {
+                exe_name: exe_name.clone(),
+                controller: ProcessController::new(),
+                handle_denied: false,
+            });
 
         // If handle access was blocked by kernel anti-cheat, manage Tier-2 OS Core Parking dynamically.
         if entry.handle_denied {
@@ -748,6 +825,7 @@ impl ShimEngine {
                 && frame.is_active_3d_demand()
                 && !frame.is_gpu_saturated()
                 && !frame.is_heavy_multi_ccd_compute()
+                && !frame.is_display_demand_satisfied()
             {
                 if let Some(parking) = &mut self.parking {
                     let pct = self.topo.primary_ccd_core_percentage();
@@ -789,6 +867,28 @@ impl ShimEngine {
                     AffinityOutcome::Failed(err) => {
                         warn!(
                             "[Dynamic] SetProcessAffinityMask failed on {} (PID {}): Win32 error {}",
+                            entry.exe_name, target_pid, err
+                        );
+                        entry.controller = ProcessController::new();
+                    }
+                }
+            }
+            ControlDecision::Locked { tier, summary } => {
+                let desired_mask = self.topo.mask_for(tier);
+                match apply_process_affinity(target_pid, desired_mask) {
+                    AffinityOutcome::Applied | AffinityOutcome::AlreadySet => {
+                        info!(
+                            "[Locked]  {} (PID {}) -> {} (0x{:016X}) | {}",
+                            entry.exe_name, target_pid, tier, desired_mask, summary
+                        );
+                    }
+                    AffinityOutcome::AccessDenied => {
+                        entry.handle_denied = true;
+                        entry.controller = ProcessController::new();
+                    }
+                    AffinityOutcome::Failed(err) => {
+                        warn!(
+                            "[Locked] SetProcessAffinityMask failed on {} (PID {}): Win32 error {}",
                             entry.exe_name, target_pid, err
                         );
                         entry.controller = ProcessController::new();
@@ -838,10 +938,8 @@ impl ShimEngine {
                 .unwrap_or(false);
 
             // Must show genuine live execution activity (rendering frames, burning GPU SM, foreground CPU, or currently constrained).
-            let has_live_activity = fps >= 10.0
-                || sm_util >= 5
-                || (is_fg && threads >= 0.5)
-                || already_constrained;
+            let has_live_activity =
+                fps >= 10.0 || sm_util >= 5 || (is_fg && threads >= 0.5) || already_constrained;
             if !has_live_activity {
                 continue;
             }
@@ -898,13 +996,16 @@ mod tests {
     }
 
     #[test]
-    fn contracts_to_ccd_physical_on_starved_3d_and_skips_smt_when_saturated() {
+    fn contracts_to_ccd_physical_on_starved_3d_and_emits_locked_summary() {
         // Simulates Time Spy Extreme GT1 / GT2: 64T starved (36% GPU, 55 FPS) -> 8C/8T (98% GPU, 152 FPS).
         let mut ctrl = ProcessController::new();
         let starved = base_7970x_frame();
 
         for _ in 0..3 {
-            assert_eq!(ctrl.step(&starved), ControlDecision::Hold(AllocationTier::FullSystem));
+            assert_eq!(
+                ctrl.step(&starved),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
         }
         match ctrl.step(&starved) {
             ControlDecision::Transition { to, .. } => {
@@ -923,12 +1024,16 @@ mod tests {
             frame_time_cv: 0.08,
         });
 
+        let mut locked_msg = None;
         for _ in 0..(EVAL_WARMUP_TICKS + EVAL_SAMPLE_TICKS) {
-            assert_eq!(
-                ctrl.step(&fed),
-                ControlDecision::Hold(AllocationTier::SingleCcdPhysical)
-            );
+            if let ControlDecision::Locked { tier, summary } = ctrl.step(&fed) {
+                assert_eq!(tier, AllocationTier::SingleCcdPhysical);
+                locked_msg = Some(summary);
+            }
         }
+        let msg = locked_msg.expect("Should emit ControlDecision::Locked with before/after gain");
+        assert!(msg.contains("36% -> 98%"), "Unexpected summary: {msg}");
+        assert!(msg.contains("55.0 -> 152.0 FPS"), "Unexpected summary: {msg}");
         assert_eq!(ctrl.current_tier(), AllocationTier::SingleCcdPhysical);
     }
 
@@ -944,7 +1049,10 @@ mod tests {
         cpu_test.power_watts = 110.0;
         cpu_test.active_cpu_threads = 40.5;
         for _ in 0..10 {
-            assert_eq!(ctrl.step(&cpu_test), ControlDecision::Hold(AllocationTier::FullSystem));
+            assert_eq!(
+                ctrl.step(&cpu_test),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
         }
 
         // 2. UE5 Shader Compilation in P0 menu: 48 active CPU threads while GPU sits at 30%
@@ -957,6 +1065,86 @@ mod tests {
                 ControlDecision::Hold(AllocationTier::FullSystem)
             );
         }
+    }
+
+    #[test]
+    fn filters_high_fps_menus_and_low_wattage_ui_while_optimizing_stuttery_scenes() {
+        let mut ctrl = ProcessController::new();
+
+        // 1. Low-wattage Cyberpunk menu: 50% util at 144W (< 28% of 575W) and 452 FPS
+        let mut menu_ui = base_7970x_frame();
+        menu_ui.gpu_util_pct = 50;
+        menu_ui.power_watts = 144.0;
+        menu_ui.present = Some(PresentStats {
+            fps: 452.2,
+            one_pct_low_fps: 302.2,
+            frame_time_cv: 0.08,
+        });
+        for _ in 0..8 {
+            assert_eq!(
+                ctrl.step(&menu_ui),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
+        }
+
+        // 2. Smooth gameplay exceeding 120 Hz monitor on both avg and 1% lows (222 FPS / 205 1% low)
+        let mut smooth_high_fps = base_7970x_frame();
+        smooth_high_fps.gpu_util_pct = 78;
+        smooth_high_fps.power_watts = 410.0;
+        smooth_high_fps.present = Some(PresentStats {
+            fps: 222.9,
+            one_pct_low_fps: 205.4,
+            frame_time_cv: 0.04,
+        });
+        for _ in 0..8 {
+            assert_eq!(
+                ctrl.step(&smooth_high_fps),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
+        }
+
+        // 3. Stuttery high-avg-FPS scene where 1% lows dip below 120 Hz (138 FPS avg, 72 FPS 1% low!) -> SHOULD optimize!
+        let mut stuttery = base_7970x_frame();
+        stuttery.gpu_util_pct = 62;
+        stuttery.power_watts = 340.0;
+        stuttery.present = Some(PresentStats {
+            fps: 138.0,
+            one_pct_low_fps: 72.0,
+            frame_time_cv: 0.22,
+        });
+        let mut triggered = false;
+        for _ in 0..4 {
+            if let ControlDecision::Transition { to, .. } = ctrl.step(&stuttery) {
+                assert_eq!(to, AllocationTier::SingleCcdPhysical);
+                triggered = true;
+            }
+        }
+        assert!(triggered, "Stuttery scene with 72 FPS 1% lows on 120Hz display should be optimized");
+    }
+
+    #[test]
+    fn filters_coast_down_cliff_when_exiting_gameplay_into_menu_or_results() {
+        let mut ctrl = ProcessController::new();
+
+        // Simulate 4 ticks coasting down from 575W gameplay onto Cyberpunk's static Results screen:
+        // Tick 1: 68% util, 490W -> Tick 2: 42% util, 410W -> Tick 3: 25% util, 350W -> Tick 4: 21% util, 290W
+        let sequence = [(68, 490.0), (42, 410.0), (25, 350.0), (21, 290.0)];
+        for (util, watts) in sequence {
+            let mut f = base_7970x_frame();
+            f.gpu_util_pct = util;
+            f.power_watts = watts;
+            f.present = Some(PresentStats {
+                fps: 95.0,
+                one_pct_low_fps: 55.0,
+                frame_time_cv: 0.25,
+            });
+            assert_eq!(
+                ctrl.step(&f),
+                ControlDecision::Hold(AllocationTier::FullSystem),
+                "Coast-down cliff must not trigger false single-CCD probe"
+            );
+        }
+        assert_eq!(ctrl.current_tier(), AllocationTier::FullSystem);
     }
 
     #[test]
@@ -1056,7 +1244,10 @@ mod tests {
                 saw_smt_probe = true;
             }
         }
-        assert!(saw_smt_probe, "Should probe SingleCcdSmt when 8 cores saturate");
+        assert!(
+            saw_smt_probe,
+            "Should probe SingleCcdSmt when 8 cores saturate"
+        );
 
         // Suppose SingleCcdSmt (8C/16T) drives 112 FPS (+18%) and 495W
         let mut smt_better = phys_saturated;
@@ -1069,9 +1260,15 @@ mod tests {
             frame_time_cv: 0.06,
         });
 
+        let mut locked_smt = false;
         for _ in 0..(EVAL_WARMUP_TICKS + EVAL_SAMPLE_TICKS) {
-            let _ = ctrl.step(&smt_better);
+            if let ControlDecision::Locked { tier, summary } = ctrl.step(&smt_better) {
+                assert_eq!(tier, AllocationTier::SingleCcdSmt);
+                assert!(summary.contains("SMT outperformed physical-only"));
+                locked_smt = true;
+            }
         }
+        assert!(locked_smt);
         assert_eq!(ctrl.current_tier(), AllocationTier::SingleCcdSmt);
     }
 
@@ -1102,6 +1299,9 @@ mod tests {
                 reverted = true;
             }
         }
-        assert!(reverted, "Should revert to FullSystem when 60 FPS cap shows zero gain");
+        assert!(
+            reverted,
+            "Should revert to FullSystem when 60 FPS cap shows zero gain"
+        );
     }
 }

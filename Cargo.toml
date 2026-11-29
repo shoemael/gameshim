@@ -1,6 +1,6 @@
 [package]
 name = "gameshim"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Zero-configuration dynamic CCD/SMT topology controller driven by live CPU, GPU, and frame-pacing telemetry"
 
