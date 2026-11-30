@@ -1,5 +1,8 @@
 use crate::engine::ShimEngine;
-use crate::startup::{disable_startup, enable_startup, is_startup_enabled};
+use crate::startup::{
+    disable_startup, enable_startup, is_running_as_msix, is_startup_enabled,
+    open_windows_startup_settings,
+};
 use crate::topology::CpuTopology;
 use anyhow::{bail, Result};
 use std::path::PathBuf;
@@ -39,6 +42,7 @@ const CMD_FORCE_RESET: usize = 1002;
 const CMD_TOGGLE_STARTUP: usize = 1003;
 const CMD_OPEN_LOG: usize = 1004;
 const CMD_QUIT: usize = 1005;
+const CMD_ABOUT: usize = 1006;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -133,6 +137,11 @@ pub fn is_elevated() -> bool {
 /// Re-launches the current executable elevated via UAC (`ShellExecuteW("runas")`) so it gets
 /// Administrator + real-time ETW FPS privileges with zero console window.
 pub fn relaunch_self_elevated() -> Result<()> {
+    relaunch_self_elevated_with_args("--elevated")
+}
+
+/// Re-launches the current executable elevated via UAC with explicit arguments.
+pub fn relaunch_self_elevated_with_args(args: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let dir = exe
         .parent()
@@ -141,7 +150,7 @@ pub fn relaunch_self_elevated() -> Result<()> {
 
     let verb = to_wide("runas");
     let file = to_wide(&exe.to_string_lossy());
-    let params = to_wide("--elevated");
+    let params = to_wide(args);
     let work_dir = to_wide(&dir.to_string_lossy());
 
     let rc = unsafe {
@@ -379,7 +388,10 @@ unsafe extern "system" fn tray_wnd_proc(
                         info!("[Tray] Manual safety reset to full_system requested");
                     }
                     CMD_TOGGLE_STARTUP => {
-                        if is_startup_enabled() {
+                        if is_running_as_msix() {
+                            info!("[Tray] Opening Windows Settings -> Apps -> Startup for MSIX StartupTask");
+                            open_windows_startup_settings();
+                        } else if is_startup_enabled() {
                             match disable_startup() {
                                 Ok(()) => info!("[Tray] Disabled Windows login auto-start task"),
                                 Err(e) => warn!("[Tray] Failed to disable startup task: {e:#}"),
@@ -397,8 +409,12 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_OPEN_LOG => {
                         open_file_in_shell(&ctx.log_path);
                     }
+                    CMD_ABOUT => {
+                        crate::about::show_about_window();
+                    }
                     CMD_QUIT => {
                         info!("[Tray] Quit selected by user; shutting down cleanly...");
+                        crate::about::close_about_window_if_open();
                         ctx.bridge.running.store(false, Ordering::Relaxed);
                         DestroyWindow(hwnd);
                     }
@@ -440,8 +456,13 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
     let gpu_line = to_wide(&snap.menu_gpu_line);
     let auto_label = to_wide("Dynamic Auto-Optimize");
     let reset_label = to_wide("Force Reset All to Full 64T");
-    let startup_label = to_wide("Start Automatically at Login (Admin)");
+    let startup_label = if is_running_as_msix() {
+        to_wide("Start Automatically at Login (Windows Settings...)")
+    } else {
+        to_wide("Start Automatically at Login (Admin)")
+    };
     let log_label = to_wide("Open Activity Log (gameshim.log)");
+    let about_label = to_wide("About GameShim");
     let quit_label = to_wide("Quit GameShim");
 
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
@@ -469,6 +490,7 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
         startup_label.as_ptr(),
     );
     AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, log_label.as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_ABOUT, about_label.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
     AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_label.as_ptr());
 

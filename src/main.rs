@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod about;
 mod engine;
 mod enforcer;
 mod present;
@@ -14,10 +15,15 @@ use crate::enforcer::{
 };
 use crate::engine::ShimEngine;
 use crate::present::PresentTracker;
-use crate::startup::{disable_startup, enable_startup, is_startup_enabled, resolve_log_file_path};
+use crate::startup::{
+    disable_startup, enable_startup, is_running_as_msix, is_startup_enabled, resolve_log_file_path,
+    uninstall_standalone_installation,
+};
 use crate::telemetry::{CpuTracker, GpuTelemetry};
 use crate::topology::{query_display_refresh_hz, AllocationTier, CpuTopology};
-use crate::tray::{is_elevated, relaunch_self_elevated, run_tray_daemon};
+use crate::tray::{
+    is_elevated, relaunch_self_elevated, relaunch_self_elevated_with_args, run_tray_daemon,
+};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::collections::{HashMap, HashSet};
@@ -79,6 +85,17 @@ enum Commands {
 
     /// Remove the Windows Logon Scheduled Task
     UninstallStartup,
+
+    /// Open the About GameShim & Open-Source Notices dialog
+    About,
+
+    /// Uninstall standalone Program Files installation (used by Windows Installed Apps)
+    #[command(hide = true)]
+    Uninstall {
+        /// Run silently without showing confirmation dialog
+        #[arg(long)]
+        quiet: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -145,9 +162,13 @@ fn open_rolling_log(path: &Path) -> Option<Arc<Mutex<File>>> {
 
 fn main() -> Result<()> {
     // Attach to parent terminal if invoked with CLI arguments (`status`, `reset`, `--help`, etc.)
-    let has_cli_args = std::env::args_os()
-        .skip(1)
-        .any(|a| a != "--elevated" && a != "--no-elevate");
+    let has_cli_args = std::env::args_os().skip(1).any(|a| {
+        a != "--elevated"
+            && a != "--no-elevate"
+            && a != "about"
+            && a != "uninstall"
+            && a != "--quiet"
+    });
     let attached_console = if has_cli_args {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
     } else {
@@ -175,9 +196,18 @@ fn main() -> Result<()> {
 
     let log_path = resolve_log_file_path();
 
-    // Auto-elevate in Tray mode if not yet running as Administrator (needed for elevated benchmarks & ETW FPS)
-    if matches!(cmd, Commands::Tray) && !cli.no_elevate && !cli.elevated && !is_elevated() {
+    // Auto-elevate in standalone Tray mode if not yet running as Administrator.
+    // Packaged Microsoft Store (MSIX) builds skip UAC self-elevation to comply with Store Policy 10.2.
+    if matches!(cmd, Commands::Tray)
+        && !cli.no_elevate
+        && !cli.elevated
+        && !is_running_as_msix()
+        && !is_elevated()
+    {
         return relaunch_self_elevated();
+    }
+    if matches!(cmd, Commands::Uninstall { .. }) && !cli.elevated && !is_elevated() {
+        return relaunch_self_elevated_with_args("uninstall --elevated");
     }
 
     let writer_factory = DualWriterFactory {
@@ -232,6 +262,16 @@ fn main() -> Result<()> {
             disable_startup()?;
             println!("Removed Windows Logon Scheduled Task 'GameShim'.");
             Ok(())
+        }
+        Commands::About => {
+            crate::about::run_standalone_about();
+            Ok(())
+        }
+        Commands::Uninstall { quiet } => {
+            let full_mask = topo.mask_for(AllocationTier::FullSystem);
+            let _ = restore_all_process_affinities(full_mask);
+            let _ = CoreParkingController::force_unpark_100();
+            uninstall_standalone_installation(quiet)
         }
     }
 }
@@ -289,9 +329,23 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
         Err(e) => println!("Could not query power scheme: {e}"),
     }
     println!(
-        "Login Auto-Start     : {}",
+        "Distribution     : {}",
+        if is_running_as_msix() {
+            "Microsoft Store (MSIX Container)"
+        } else if is_elevated() {
+            "Standalone Desktop (Administrator)"
+        } else {
+            "Standalone Desktop (Standard User)"
+        }
+    );
+    println!(
+        "Login Auto-Start : {}",
         if is_startup_enabled() {
-            "Enabled (Task Scheduler 'GameShim')"
+            if is_running_as_msix() {
+                "Enabled (Windows Startup Apps)"
+            } else {
+                "Enabled (Task Scheduler 'GameShim')"
+            }
         } else {
             "Disabled"
         }

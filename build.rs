@@ -21,8 +21,15 @@ fn main() {
         return;
     };
 
+    let ver_major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
+    let ver_minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "3".into());
+    let ver_patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "2".into());
+
     let status = Command::new(&rc_exe)
         .arg("/nologo")
+        .arg(format!("/dVER_MAJOR={ver_major}"))
+        .arg(format!("/dVER_MINOR={ver_minor}"))
+        .arg(format!("/dVER_PATCH={ver_patch}"))
         .arg("/fo")
         .arg(&out_res)
         .arg(&rc_file)

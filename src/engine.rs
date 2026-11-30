@@ -691,7 +691,7 @@ struct ManagedProcess {
 pub struct ShimEngine {
     topo: CpuTopology,
     poll_interval_ms: u64,
-    gpu: GpuTelemetry,
+    gpu: Option<GpuTelemetry>,
     cpu: CpuTracker,
     present: Option<PresentTracker>,
     parking: Option<CoreParkingController>,
@@ -713,7 +713,15 @@ impl ShimEngine {
         poll_interval_ms: u64,
         tray: Option<Arc<TrayBridge>>,
     ) -> Result<Self> {
-        let gpu = GpuTelemetry::init()?;
+        let gpu = match GpuTelemetry::init() {
+            Ok(g) => Some(g),
+            Err(e) => {
+                warn!(
+                    "NVIDIA NVML unavailable at startup ({e:#}); running in standby mode and retrying periodically."
+                );
+                None
+            }
+        };
         let cpu = CpuTracker::new();
         let present = PresentTracker::try_start();
         let parking = CoreParkingController::new().ok();
@@ -791,7 +799,11 @@ impl ShimEngine {
         // Prune exited processes
         self.managed.retain(|pid, _| proc_names.contains_key(pid));
 
-        let snap = self.gpu.sample()?;
+        if self.gpu.is_none() && self.tick_counter % 40 == 1 {
+            self.gpu = GpuTelemetry::init().ok();
+        }
+
+        let snap_opt = self.gpu.as_mut().and_then(|g| g.sample().ok());
         let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
 
         // Handle manual Force Reset or Paused toggle from the System Tray UI
@@ -808,12 +820,17 @@ impl ShimEngine {
                     self.shutdown_restore();
                     self.was_paused = true;
                 }
-                self.publish_tray_state(&snap, None, None, true);
+                self.publish_tray_state(snap_opt.as_ref(), None, None, true);
                 return Ok(());
             } else if self.was_paused {
                 self.was_paused = false;
             }
         }
+
+        let Some(snap) = snap_opt else {
+            self.publish_tray_state(None, None, None, false);
+            return Ok(());
+        };
 
         let fg = foreground_process();
         let fg_pid = fg.as_ref().map(|f| f.pid);
@@ -850,6 +867,7 @@ impl ShimEngine {
         }
 
         if !self.topo.is_multi_ccd_or_smt() {
+            self.publish_tray_state(Some(&snap), None, None, false);
             return Ok(());
         }
 
@@ -889,7 +907,7 @@ impl ShimEngine {
         }
 
         let Some(target_pid) = active_target_pid else {
-            self.publish_tray_state(&snap, None, None, false);
+            self.publish_tray_state(Some(&snap), None, None, false);
             return Ok(());
         };
 
@@ -949,7 +967,7 @@ impl ShimEngine {
                 AllocationTier::FullSystem
             };
             self.publish_tray_state(
-                &snap,
+                Some(&snap),
                 Some((&exe_name, parked_tier)),
                 present_stats.map(|p| p.fps),
                 false,
@@ -1023,7 +1041,7 @@ impl ShimEngine {
             .map(|m| m.controller.current_tier())
             .unwrap_or(AllocationTier::FullSystem);
         self.publish_tray_state(
-            &snap,
+            Some(&snap),
             Some((&exe_name, current_tier)),
             present_stats.map(|p| p.fps),
             false,
@@ -1034,7 +1052,7 @@ impl ShimEngine {
 
     fn publish_tray_state(
         &self,
-        snap: &GpuSnapshot,
+        snap: Option<&GpuSnapshot>,
         active_app: Option<(&str, AllocationTier)>,
         fps: Option<f32>,
         paused: bool,
@@ -1043,21 +1061,25 @@ impl ShimEngine {
             return;
         };
 
-        let short_gpu = snap
-            .name
-            .strip_prefix("NVIDIA GeForce ")
-            .or_else(|| snap.name.strip_prefix("NVIDIA "))
-            .unwrap_or(&snap.name);
+        let gpu_line = if let Some(snap) = snap {
+            let short_gpu = snap
+                .name
+                .strip_prefix("NVIDIA GeForce ")
+                .or_else(|| snap.name.strip_prefix("NVIDIA "))
+                .unwrap_or(&snap.name);
 
-        let fps_suffix = fps
-            .filter(|&f| f >= 5.0)
-            .map(|f| format!(" | {f:.0} FPS"))
-            .unwrap_or_default();
+            let fps_suffix = fps
+                .filter(|&f| f >= 5.0)
+                .map(|f| format!(" | {f:.0} FPS"))
+                .unwrap_or_default();
 
-        let gpu_line = format!(
-            "{short_gpu}: {}% | {:.0}W | {}°C{fps_suffix}",
-            snap.gpu_util_pct, snap.power_watts, snap.temp_c
-        );
+            format!(
+                "{short_gpu}: {}% | {:.0}W | {}°C{fps_suffix}",
+                snap.gpu_util_pct, snap.power_watts, snap.temp_c
+            )
+        } else {
+            "GPU: NVIDIA NVML not detected (Standby)".to_string()
+        };
 
         let (visual, menu_status_line, tooltip) = if paused {
             let status = format!(
