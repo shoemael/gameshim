@@ -29,12 +29,15 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GpImage, GpPath, GpPen, InterpolationModeHighQualityBicubic, PixelOffsetModeHalf,
     SmoothingModeAntiAlias, UnitPixel,
 };
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
@@ -42,13 +45,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadImageW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, MB_ICONERROR, MB_OK, MSG, SM_CXICON, SM_CYICON, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
+    IDC_HAND, IMAGE_ICON, MB_ICONERROR, MB_OK, MSG, SM_CXICON, SM_CYICON, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -163,19 +167,27 @@ fn install_dir() -> PathBuf {
 
 fn stop_existing_gameshim() {
     unsafe {
-        for cls in ["GameShimAboutDialogWindow", "GameShimTrayHiddenWindow"] {
-            let wcls = to_wide(cls);
-            let hwnd = FindWindowW(wcls.as_ptr(), core::ptr::null());
-            if !hwnd.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
+        let about_cls = to_wide("GameShimAboutDialogWindow");
+        let about_hwnd = FindWindowW(about_cls.as_ptr(), core::ptr::null());
+        if !about_hwnd.is_null() {
+            let _ = PostMessageW(about_hwnd, WM_CLOSE, 0, 0);
         }
+
         let tray_cls = to_wide("GameShimTrayHiddenWindow");
-        for _ in 0..25 {
-            if FindWindowW(tray_cls.as_ptr(), core::ptr::null()).is_null() {
-                break;
+        let tray_hwnd = FindWindowW(tray_cls.as_ptr(), core::ptr::null());
+        if !tray_hwnd.is_null() {
+            let mut tray_pid: u32 = 0;
+            GetWindowThreadProcessId(tray_hwnd, &mut tray_pid);
+            let proc_handle = if tray_pid != 0 {
+                OpenProcess(PROCESS_SYNCHRONIZE, 0, tray_pid)
+            } else {
+                core::ptr::null_mut()
+            };
+            let _ = PostMessageW(tray_hwnd, WM_CLOSE, 0, 0);
+            if !proc_handle.is_null() {
+                WaitForSingleObject(proc_handle, 4000);
+                CloseHandle(proc_handle);
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }
@@ -204,7 +216,7 @@ fn perform_installation(enable_login_startup: bool, launch_now: bool) -> Result<
     if launch_now {
         let _ = Command::new(&target_exe)
             .arg("--elevated")
-            .current_dir(&dir)
+            .current_dir(std::env::temp_dir())
             .spawn();
     }
 

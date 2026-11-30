@@ -51,9 +51,12 @@ try {
     # 4. Prepare dist/ and MSIX staging directory
     $DistDir  = Join-Path $RepoRoot "dist"
     $StageDir = Join-Path $RepoRoot "target\msix-stage"
-    if (Test-Path $DistDir)  { Remove-Item $DistDir  -Recurse -Force }
+    if (Test-Path $DistDir) {
+        Get-ChildItem -Path $DistDir -File | Remove-Item -Force
+    } else {
+        New-Item -ItemType Directory -Path $DistDir | Out-Null
+    }
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $DistDir | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "Assets") | Out-Null
 
     Write-Host "`n[2/5] Staging MSIX layout & compiling PRI resources..." -ForegroundColor Yellow

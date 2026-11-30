@@ -53,7 +53,7 @@ struct Cli {
     poll_ms: u64,
 
     /// Internal flag set after self-elevation via UAC to prevent elevation loops
-    #[arg(long, hide = true)]
+    #[arg(long, global = true, hide = true)]
     elevated: bool,
 
     /// Run in tray mode without requesting Administrator elevation
@@ -95,6 +95,10 @@ enum Commands {
         /// Run silently without showing confirmation dialog
         #[arg(long)]
         quiet: bool,
+
+        /// Internal install directory passed when relaunched from %TEMP%
+        #[arg(long, hide = true)]
+        install_dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -168,7 +172,8 @@ fn main() -> Result<()> {
             && a != "about"
             && a != "uninstall"
             && a != "--quiet"
-    });
+            && a != "--install-dir"
+    }) && !std::env::args_os().any(|a| a == "uninstall");
     let attached_console = if has_cli_args {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
     } else {
@@ -194,7 +199,16 @@ fn main() -> Result<()> {
         false
     };
 
-    let log_path = resolve_log_file_path();
+    let is_uninstall = matches!(cmd, Commands::Uninstall { .. });
+    if is_uninstall {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+    } else if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.to_string_lossy().to_ascii_lowercase().contains("\\program files") {
+                let _ = std::env::set_current_dir(std::env::temp_dir());
+            }
+        }
+    }
 
     // Auto-elevate in standalone Tray mode if not yet running as Administrator.
     // Packaged Microsoft Store (MSIX) builds skip UAC self-elevation to comply with Store Policy 10.2.
@@ -206,12 +220,28 @@ fn main() -> Result<()> {
     {
         return relaunch_self_elevated();
     }
-    if matches!(cmd, Commands::Uninstall { .. }) && !cli.elevated && !is_elevated() {
-        return relaunch_self_elevated_with_args("uninstall --elevated");
+    if let Commands::Uninstall { quiet, ref install_dir } = cmd {
+        if !cli.elevated && !is_elevated() {
+            let mut args = String::from("--elevated uninstall");
+            if quiet {
+                args.push_str(" --quiet");
+            }
+            if let Some(dir) = install_dir {
+                args.push_str(&format!(" --install-dir \"{}\"", dir.display()));
+            }
+            return relaunch_self_elevated_with_args(&args);
+        }
     }
 
+    let log_path = resolve_log_file_path();
+    let log_file = if is_uninstall {
+        None
+    } else {
+        open_rolling_log(&log_path)
+    };
+
     let writer_factory = DualWriterFactory {
-        log_file: open_rolling_log(&log_path),
+        log_file,
         echo_stdout: console_active,
     };
 
@@ -267,11 +297,11 @@ fn main() -> Result<()> {
             crate::about::run_standalone_about();
             Ok(())
         }
-        Commands::Uninstall { quiet } => {
+        Commands::Uninstall { quiet, install_dir } => {
             let full_mask = topo.mask_for(AllocationTier::FullSystem);
             let _ = restore_all_process_affinities(full_mask);
             let _ = CoreParkingController::force_unpark_100();
-            uninstall_standalone_installation(quiet)
+            uninstall_standalone_installation(quiet, install_dir)
         }
     }
 }

@@ -3,14 +3,18 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_OK, WM_CLOSE,
+    FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_OK,
+    WM_CLOSE,
 };
 
 const TASK_NAME: &str = "GameShim";
@@ -270,7 +274,7 @@ pub fn disable_startup() -> Result<()> {
     Ok(())
 }
 
-/// Gracefully shuts down any running `GameShim` tray daemon so it restores affinities & core parking.
+/// Gracefully shuts down any running `GameShim` tray daemon and waits for its OS process to exit.
 pub fn stop_running_tray_instance() {
     unsafe {
         let about_cls = to_wide("GameShimAboutDialogWindow");
@@ -282,11 +286,26 @@ pub fn stop_running_tray_instance() {
         let tray_cls = to_wide("GameShimTrayHiddenWindow");
         let tray_hwnd = FindWindowW(tray_cls.as_ptr(), core::ptr::null());
         if !tray_hwnd.is_null() {
+            let mut tray_pid: u32 = 0;
+            GetWindowThreadProcessId(tray_hwnd, &mut tray_pid);
+            let proc_handle = if tray_pid != 0 && tray_pid != std::process::id() {
+                OpenProcess(PROCESS_SYNCHRONIZE, 0, tray_pid)
+            } else {
+                core::ptr::null_mut()
+            };
+
             let _ = PostMessageW(tray_hwnd, WM_CLOSE, 0, 0);
-            for _ in 0..25 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if FindWindowW(tray_cls.as_ptr(), core::ptr::null()).is_null() {
-                    break;
+
+            if !proc_handle.is_null() {
+                // Wait up to 4 seconds for worker thread join & process handle release
+                WaitForSingleObject(proc_handle, 4000);
+                CloseHandle(proc_handle);
+            } else {
+                for _ in 0..25 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if FindWindowW(tray_cls.as_ptr(), core::ptr::null()).is_null() {
+                        break;
+                    }
                 }
             }
         }
@@ -294,18 +313,64 @@ pub fn stop_running_tray_instance() {
 }
 
 /// Uninstalls the standalone `C:\Program Files\GameShim` installation (invoked by Windows Installed Apps).
-pub fn uninstall_standalone_installation(quiet: bool) -> Result<()> {
+///
+/// Uses the standard Windows two-stage temp-copy pattern:
+/// 1. When invoked from `C:\Program Files\GameShim\gameshim.exe`, copies itself to `%TEMP%`,
+///    spawns the temp copy with `--install-dir`, and exits immediately so `gameshim.exe` is unlocked.
+/// 2. The `%TEMP%` copy stops the tray process, deletes `C:\Program Files\GameShim` synchronously,
+///    cleans up shortcuts/tasks/registry/logs, shows confirmation, and self-deletes from `%TEMP%`.
+pub fn uninstall_standalone_installation(
+    quiet: bool,
+    relayed_install_dir: Option<PathBuf>,
+) -> Result<()> {
+    let temp_dir = std::env::temp_dir();
+    let _ = std::env::set_current_dir(&temp_dir);
+
+    let cur_exe = std::env::current_exe().context("Failed to locate current executable")?;
+
+    // Stage 1: If we are still executing inside the install directory (not %TEMP%), relay to %TEMP% and exit.
+    if relayed_install_dir.is_none() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            let temp_canon = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+            let dir_canon =
+                std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+
+            if !dir_canon
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&temp_canon.to_string_lossy())
+            {
+                let temp_exe =
+                    temp_dir.join(format!("gameshim-uninstaller-{}.exe", std::process::id()));
+                std::fs::copy(&cur_exe, &temp_exe).with_context(|| {
+                    format!("Failed to stage uninstaller to {}", temp_exe.display())
+                })?;
+
+                let mut cmd = Command::new(&temp_exe);
+                cmd.current_dir(&temp_dir)
+                    .arg("--elevated")
+                    .arg("uninstall")
+                    .arg("--install-dir")
+                    .arg(exe_dir);
+                if quiet {
+                    cmd.arg("--quiet");
+                }
+                cmd.spawn()
+                    .context("Failed to launch staged uninstaller from %TEMP%")?;
+                return Ok(());
+            }
+        }
+    }
+
+    // Stage 2: Running from %TEMP% — stop tray, remove tasks/shortcuts/registry/logs, and delete install dir!
     stop_running_tray_instance();
     let _ = disable_startup();
 
-    // Remove Start Menu shortcut
     if let Some(prog_data) = std::env::var_os("ProgramData") {
         let lnk = PathBuf::from(prog_data)
             .join(r"Microsoft\Windows\Start Menu\Programs\GameShim.lnk");
         let _ = std::fs::remove_file(lnk);
     }
 
-    // Remove Add/Remove Programs registry entry
     unsafe {
         let subkey = to_wide(UNINSTALL_REG_SUBKEY);
         let mut hkey: HKEY = core::ptr::null_mut();
@@ -322,32 +387,54 @@ pub fn uninstall_standalone_installation(quiet: bool) -> Result<()> {
         }
     }
 
-    // Remove %LOCALAPPDATA%\DigitalGraffiti\GameShim logs
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let app_dir = PathBuf::from(local_app_data)
             .join("DigitalGraffiti")
             .join("GameShim");
-        let _ = std::fs::remove_dir_all(app_dir);
+        let _ = std::fs::remove_dir_all(&app_dir);
+        if let Some(dg_dir) = app_dir.parent() {
+            // Remove parent DigitalGraffiti folder only if empty (preserves SpyVault or other apps)
+            let _ = std::fs::remove_dir(dg_dir);
+        }
     }
 
-    // Schedule self-deletion of C:\Program Files\GameShim after exit if running from Program Files
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if exe_dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("\\program files")
-            {
-                let script = format!(
-                    "ping 127.0.0.1 -n 2 > nul & del /f /q \"{}\" & rmdir \"{}\"",
-                    exe.display(),
-                    exe_dir.display()
-                );
-                let _ = Command::new("cmd.exe")
-                    .args(["/C", &script])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+    if let Some(ref target_dir) = relayed_install_dir {
+        for _ in 0..50 {
+            if !target_dir.exists() {
+                break;
             }
+            if let Ok(entries) = std::fs::read_dir(&target_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            if std::fs::remove_dir(&target_dir).is_ok() || !target_dir.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+
+        // If File Explorer still holds an open directory handle on the empty folder, retry briefly in background
+        if target_dir.exists() {
+            let ps_cleanup = format!(
+                "for ($i = 0; $i -lt 30; $i++) {{ \
+                   Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue; \
+                   if (-not (Test-Path -LiteralPath '{}')) {{ break }}; \
+                   Start-Sleep -Milliseconds 500 \
+                 }}",
+                target_dir.to_string_lossy().replace('\'', "''"),
+                target_dir.to_string_lossy().replace('\'', "''")
+            );
+            let _ = Command::new("powershell.exe")
+                .current_dir(&temp_dir)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cleanup])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
     }
 
@@ -364,6 +451,26 @@ pub fn uninstall_standalone_installation(quiet: bool) -> Result<()> {
                 MB_OK | MB_ICONINFORMATION,
             );
         }
+    }
+
+    // Finally, clean up our own temporary uninstaller executable from %TEMP% after exit
+    if relayed_install_dir.is_some() {
+        let self_cleanup = format!(
+            "Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue",
+            cur_exe.to_string_lossy().replace('\'', "''")
+        );
+        let _ = Command::new("powershell.exe")
+            .current_dir(&temp_dir)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &self_cleanup,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 
     Ok(())
