@@ -20,9 +20,15 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
   - **Scales up & releases dynamically**: Steps up to `single_ccd_smt` (`8C/16T`) if all 8 physical cores saturate (`>=80%`) with remaining GPU headroom, and releases immediately back to `64T` when 3D rendering shifts to CPU loading or compute.
 - **Anti-Cheat Fallback & Crash Safety (`src/enforcer.rs`)**: Focus-scoped `powrprof.dll` (`CPMINCORES`/`CPMAXCORES`) CCD parking when kernel anti-cheats block process handles, with startup crash recovery and unconditional `Drop` restoration.
 
-## Quick Start
+## Download & Installation
 
-Double-click **`target\release\gameshim.exe`** (or **`Run-GameShim-Admin.bat`**) — `GameShim` requests UAC elevation once and launches silently into your Windows System Tray. Right-click the tray icon and check **`Start Automatically at Login (Admin)`** to launch automatically at boot with no UAC prompt.
+- **GitHub Releases (Full Administrator + DirectX ETW FPS Edition):**
+  - Download **`GameShim-Setup-0.4.0-x64.exe`** or **`GameShim-0.4.0-portable-x64.zip`** from [**GitHub Releases**](https://github.com/shoemael/gameshim/releases).
+  - Installs to `C:\Program Files\GameShim`, registers in *Windows Settings → Apps → Installed apps*, and optionally registers an elevated Windows Logon Scheduled Task so `GameShim` starts silently in the System Tray at login with zero UAC prompts.
+- **Microsoft Store Edition (`MSIX`):**
+  - Available from the [**Microsoft Store**](https://apps.microsoft.com/detail/9P3RC159MG0M) (signed by Microsoft Store with native *Windows Settings → Apps → Startup* integration and zero UAC prompts).
+
+## CLI & Build from Source
 
 ```powershell
 # Launch silent System Tray daemon (default)
@@ -36,4 +42,13 @@ Double-click **`target\release\gameshim.exe`** (or **`Run-GameShim-Admin.bat`**)
 
 # Safety reset: restore all process affinities and OS core parking to 100%
 .\target\release\gameshim.exe reset | Out-Host
+
+# Build release installer, portable archive, and MSIX packages into dist/
+.\packaging\build-packages.ps1
 ```
+
+---
+
+<p align="center">
+  Developed by <a href="https://digitalgraffiti.org/"><strong>Digital Graffiti LLC</strong></a>
+</p>
