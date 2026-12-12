@@ -4,6 +4,7 @@ version = "0.5.0"
 edition = "2021"
 default-run = "gameshim"
 authors = ["Digital Graffiti LLC <contact@digitalgraffiti.org>"]
+license = "MIT"
 homepage = "https://digitalgraffiti.org/"
 repository = "https://github.com/shoemael/gameshim"
 description = "Zero-configuration dynamic CCD/SMT topology controller & Windows System Tray daemon"
