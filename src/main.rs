@@ -10,7 +10,7 @@ mod topology;
 mod tray;
 
 use crate::enforcer::{
-    foreground_process, is_protected_os_process, list_processes, restore_all_process_affinities,
+    foreground_process, is_protected_os_process, list_processes, restore_all_process_tiers,
     CoreParkingController,
 };
 use crate::engine::ShimEngine;
@@ -271,12 +271,12 @@ fn main() -> Result<()> {
         }
         Commands::Status => cmd_status(&topo),
         Commands::Reset => {
-            let full_mask = topo.mask_for(AllocationTier::FullSystem);
-            let count = restore_all_process_affinities(full_mask);
+            let count = restore_all_process_tiers(&topo);
             CoreParkingController::force_unpark_100()?;
             println!(
-                "Safety reset complete: restored {} process(es) to 0x{:016X} and OS Core Parking (CPMAXCORES) to 100%.",
-                count, full_mask
+                "Safety reset complete: restored {} process(es) to {} and OS Core Parking (CPMAXCORES) to 100%.",
+                count,
+                topo.format_tier_target(AllocationTier::FullSystem)
             );
             Ok(())
         }
@@ -298,8 +298,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Uninstall { quiet, install_dir } => {
-            let full_mask = topo.mask_for(AllocationTier::FullSystem);
-            let _ = restore_all_process_affinities(full_mask);
+            let _ = restore_all_process_tiers(&topo);
             let _ = CoreParkingController::force_unpark_100();
             uninstall_standalone_installation(quiet, install_dir)
         }
@@ -309,23 +308,40 @@ fn main() -> Result<()> {
 fn cmd_status(topo: &CpuTopology) -> Result<()> {
     println!("=== CPU & Display Topology ===");
     println!(
-        "Physical Cores : {} | Logical Threads : {} | L3 CCD Domains : {} | Display Refresh : {} Hz",
+        "Physical Cores : {} | Logical Threads : {} | Processor Groups : {} | L3 CCD Domains : {} | Display Refresh : {} Hz",
         topo.physical_core_count,
         topo.logical_thread_count,
+        topo.processor_group_count,
         topo.ccds.len(),
         query_display_refresh_hz()
             .map(|hz| hz.to_string())
             .unwrap_or_else(|| "Unknown".into())
     );
+    if topo.is_multi_group() {
+        for &(grp, mask) in &topo.group_thread_masks {
+            println!(
+                "  Processor Group {} ({:>2}T) -> Active Mask: 0x{:016X}",
+                grp,
+                mask.count_ones(),
+                mask
+            );
+        }
+    }
     for ccd in &topo.ccds {
         let primary_tag = if ccd.index == topo.primary_ccd_index {
             " [Primary]"
         } else {
             ""
         };
+        let group_prefix = if topo.is_multi_group() {
+            format!("Group {}, ", ccd.group)
+        } else {
+            String::new()
+        };
         println!(
-            "  CCD{} ({:>5} KB L3, {}C/{}T){} -> SMT Mask: 0x{:016X} | Physical Only: 0x{:016X}",
+            "  CCD{} ({}{:>5} KB L3, {}C/{}T){} -> SMT Mask: 0x{:016X} | Physical Only: 0x{:016X}",
             ccd.index + 1,
+            group_prefix,
             ccd.size_kb,
             ccd.core_count,
             ccd.thread_count,
@@ -341,10 +357,10 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
         AllocationTier::FullSystem,
     ] {
         println!(
-            "    {:20} ({:>2}T) -> 0x{:016X}",
+            "    {:20} ({:>3}T) -> {}",
             tier.to_string(),
             topo.thread_capacity_for(tier),
-            topo.mask_for(tier)
+            topo.format_tier_target(tier)
         );
     }
 

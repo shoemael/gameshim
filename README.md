@@ -13,17 +13,20 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
 - **Silent Windows System Tray UI (`src/tray.rs`)**:
   - Multi-DPI tray icon with live visual state indicator (normal 4-CCD emblem when idle/monitoring, **bright green badge** when `CCD1` is actively locked, **amber pause badge** when paused).
   - Live hover tooltip and context-menu telemetry (`Active App`, `CCD Tier`, `GPU %`, `Watts`, `Temp`, and `FPS`).
-  - One-click **`Dynamic Auto-Optimize`** pause/resume, **`Force Reset All to Full 64T`**, **`Start Automatically at Login (Admin)`** (Task Scheduler logon registration with zero UAC prompt at boot), **`Open Activity Log (gameshim.log)`**, and **`About GameShim`** (Digital Graffiti LLC attribution & open-source notices).
+  - One-click **`Dynamic Auto-Optimize`** pause/resume, **`Force Reset All to Full <N>T`**, **`Start Automatically at Login (Admin)`** (Task Scheduler logon registration with zero UAC prompt at boot), **`Open Activity Log (gameshim.log)`**, and **`About GameShim`** (Digital Graffiti LLC attribution & open-source notices).
+- **Multi-Processor-Group & Multi-CCD Architecture (`src/topology.rs`, `src/enforcer.rs`)**:
+  - Scales seamlessly from **`12C/24T` & `16C/32T` Ryzen 9** (including asymmetric `X3D` 3D V-Cache CCD preference) and **`24C/48T`–`32C/64T` Threadripper** up through multi-Processor-Group **`64C/128T` (`7980X`/`9980X`)** and **`96C/192T` (`7995WX`/`9995WX`)** workstations.
+  - Uses `GetLogicalProcessorInformationEx` + `GetSystemCpuSetInformation` across all Windows Processor Groups, automatically pairing the single-group `SetProcessAffinityMask` fast path on `<=64T` systems with lossless cross-group `SetProcessDefaultCpuSets` enforcement and `128T`/`192T` full-group restoration on `>64T` systems.
 - **Closed-Loop Dynamic Controller (`src/engine.rs`)**:
-  - **Stays on `full_system` (`64T`)** during desktop work, compiling, shader compilation bursts, pure CPU benchmarks (*3DMark CPU Profile*, *Time Spy* Stage 3 CPU Test), smooth `120 Hz`+ gameplay, and GPU-saturated workloads (*Steel Nomad*, *Port Royal*, path-traced *Cyberpunk 2077*).
-  - **Contracts to `single_ccd_physical` (`8C/8T`)** within `1.0s` when an active `P0` 3D workload is starving the GPU due to cross-CCD / SMT overhead (e.g., *Time Spy* Graphics Tests 1 & 2).
-  - **Scales up & releases dynamically**: Steps up to `single_ccd_smt` (`8C/16T`) if all 8 physical cores saturate (`>=80%`) with remaining GPU headroom, and releases immediately back to `64T` when 3D rendering shifts to CPU loading or compute.
+  - **Stays on `full_system` (`24T`–`192T`)** during desktop work, compiling, shader compilation bursts, pure CPU benchmarks (*3DMark CPU Profile*, *Time Spy* Stage 3 CPU Test), smooth `120 Hz`+ gameplay, and GPU-saturated workloads (*Steel Nomad*, *Port Royal*, path-traced *Cyberpunk 2077*).
+  - **Contracts to `single_ccd_physical` (`8C/8T` or `6C/6T`)** within `1.0s` when an active `P0` 3D workload is starving the GPU due to cross-CCD / SMT overhead (e.g., *Time Spy* Graphics Tests 1 & 2, *Fire Strike Ultra* GT1).
+  - **Scales up & releases dynamically**: Steps up to `single_ccd_smt` (`8C/16T` or `6C/12T`) if all physical cores on `CCD1` saturate (`>=80%`) with remaining GPU headroom, and releases immediately back to full system threads when 3D rendering shifts to CPU loading or compute.
 - **Anti-Cheat Fallback & Crash Safety (`src/enforcer.rs`)**: Focus-scoped `powrprof.dll` (`CPMINCORES`/`CPMAXCORES`) CCD parking when kernel anti-cheats block process handles, with startup crash recovery and unconditional `Drop` restoration.
 
 ## Download & Installation
 
 - **GitHub Releases (Full Administrator + DirectX ETW FPS Edition):**
-  - Download **`GameShim-Setup-0.4.0-x64.exe`** or **`GameShim-0.4.0-portable-x64.zip`** from [**GitHub Releases**](https://github.com/shoemael/gameshim/releases).
+  - Download **`GameShim-Setup-0.5.0-x64.exe`** or **`GameShim-0.5.0-portable-x64.zip`** from [**GitHub Releases**](https://github.com/shoemael/gameshim/releases).
   - Installs to `C:\Program Files\GameShim`, registers in *Windows Settings → Apps → Installed apps*, and optionally registers an elevated Windows Logon Scheduled Task so `GameShim` starts silently in the System Tray at login with zero UAC prompts.
 - **Microsoft Store Edition (`MSIX`):**
   - Available from the [**Microsoft Store**](https://apps.microsoft.com/detail/9P3RC159MG0M) (signed by Microsoft Store with native *Windows Settings → Apps → Startup* integration and zero UAC prompts).

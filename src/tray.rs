@@ -199,6 +199,7 @@ fn acquire_single_instance_mutex() -> Option<SingletonMutex> {
 struct WindowContext {
     bridge: Arc<TrayBridge>,
     log_path: PathBuf,
+    logical_thread_count: u32,
     icon_monitoring: HICON,
     icon_active: HICON,
     icon_paused: HICON,
@@ -271,6 +272,7 @@ pub fn run_tray_daemon(topo: CpuTopology, poll_ms: u64, log_path: PathBuf) -> Re
     let ctx = Box::new(WindowContext {
         bridge: bridge.clone(),
         log_path: log_path.clone(),
+        logical_thread_count: topo.logical_thread_count,
         icon_monitoring: load_embedded_icon(hinst, RES_ICON_MONITORING),
         icon_active: load_embedded_icon(hinst, RES_ICON_ACTIVE),
         icon_paused: load_embedded_icon(hinst, RES_ICON_PAUSED),
@@ -455,7 +457,10 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
     ));
     let gpu_line = to_wide(&snap.menu_gpu_line);
     let auto_label = to_wide("Dynamic Auto-Optimize");
-    let reset_label = to_wide("Force Reset All to Full 64T");
+    let reset_label = to_wide(&format!(
+        "Force Reset All to Full {}T",
+        ctx.logical_thread_count
+    ));
     let startup_label = if is_running_as_msix() {
         to_wide("Start Automatically at Login (Windows Settings...)")
     } else {

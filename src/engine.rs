@@ -1,6 +1,6 @@
 use crate::enforcer::{
-    apply_process_affinity, foreground_process, is_protected_os_process, list_processes,
-    restore_all_process_affinities, AffinityOutcome, CoreParkingController, ProcEntry,
+    apply_process_tier, foreground_process, is_protected_os_process, list_processes,
+    restore_all_process_tiers, AffinityOutcome, CoreParkingController, ProcEntry,
 };
 use crate::present::{PresentStats, PresentTracker};
 use crate::telemetry::{CpuTracker, GpuSnapshot, GpuTelemetry};
@@ -56,11 +56,11 @@ impl TelemetryFrame {
     }
 
     /// True when the process is executing massive parallel CPU compute across multiple CCDs
-    /// (e.g. UE5 shader compilation with 3D background UI, asset decompression, or 64T physics).
-    /// Any workload sustaining >1.18x a single CCD's full SMT capacity (~18.9 active threads on 16T CCDs)
-    /// cannot physically fit inside one CCD without starving CPU worker threads.
+    /// (e.g. UE5 shader compilation with 3D background UI, asset decompression, or 64T–192T physics).
+    /// Any workload sustaining >1.18x a single CCD's full SMT capacity (~18.9 active threads on 8C/16T CCDs,
+    /// ~14.2 active threads on 6C/12T Ryzen 9 CCDs) cannot physically fit inside one CCD without starving workers.
     pub fn is_heavy_multi_ccd_compute(&self) -> bool {
-        let ccd_overflow = (self.ccd_smt_threads as f32 * 1.18).max(18.5);
+        let ccd_overflow = (self.ccd_smt_threads as f32 * 1.18).max(13.5);
         let sys_fraction = self.total_logical_threads as f32 * 0.42;
         self.active_cpu_threads >= ccd_overflow.min(sys_fraction.max(ccd_overflow))
     }
@@ -750,11 +750,17 @@ impl ShimEngine {
         } else {
             "NVML+CPU mode (run as Admin for ETW FPS)"
         };
+        let enforcement_mode = if self.topo.is_multi_group() {
+            format!("{} groups via CPU Sets", self.topo.processor_group_count)
+        } else {
+            "1 group via AffinityMask".to_string()
+        };
         info!(
-            "GameShim dynamic controller active ({}C/{}T across {} CCDs, display={}Hz, {}, poll={}ms).",
+            "GameShim dynamic controller active ({}C/{}T across {} CCDs [{}], display={}Hz, {}, poll={}ms).",
             self.topo.physical_core_count,
             self.topo.logical_thread_count,
             self.topo.ccds.len(),
+            enforcement_mode,
             self.cached_refresh_hz.unwrap_or(0),
             etw_state,
             poll_dur.as_millis()
@@ -773,10 +779,9 @@ impl ShimEngine {
     }
 
     fn shutdown_restore(&mut self) {
-        let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
         for (&pid, proc_state) in &self.managed {
             if proc_state.controller.current_tier() != AllocationTier::FullSystem {
-                let _ = apply_process_affinity(pid, full_mask);
+                let _ = apply_process_tier(pid, &self.topo, AllocationTier::FullSystem);
             }
         }
         self.managed.clear();
@@ -804,13 +809,12 @@ impl ShimEngine {
         }
 
         let snap_opt = self.gpu.as_mut().and_then(|g| g.sample().ok());
-        let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
 
         // Handle manual Force Reset or Paused toggle from the System Tray UI
         if let Some(tray) = self.tray.clone() {
             if tray.take_force_reset() {
                 self.shutdown_restore();
-                let _ = restore_all_process_affinities(full_mask);
+                let _ = restore_all_process_tiers(&self.topo);
                 let _ = CoreParkingController::force_unpark_100();
             }
 
@@ -875,7 +879,6 @@ impl ShimEngine {
         let active_target_pid =
             self.select_primary_3d_pid(&snap, &proc_names, &cpu_threads, fg.as_ref());
 
-        let full_mask = self.topo.mask_for(AllocationTier::FullSystem);
         let ccd_phys_cores = self
             .topo
             .thread_capacity_for(AllocationTier::SingleCcdPhysical);
@@ -893,7 +896,7 @@ impl ShimEngine {
             if let Some(m) = self.managed.get_mut(&pid) {
                 if m.controller.current_tier() != AllocationTier::FullSystem {
                     if matches!(
-                        apply_process_affinity(pid, full_mask),
+                        apply_process_tier(pid, &self.topo, AllocationTier::FullSystem),
                         AffinityOutcome::Applied | AffinityOutcome::AlreadySet
                     ) {
                         info!(
@@ -975,23 +978,29 @@ impl ShimEngine {
             return Ok(());
         }
 
+        let api_name = if self.topo.is_multi_group() {
+            "SetProcessDefaultCpuSets"
+        } else {
+            "SetProcessAffinityMask"
+        };
+
         match entry.controller.step(&frame) {
             ControlDecision::Hold(_) => {}
             ControlDecision::Transition { to, reason } => {
-                let desired_mask = self.topo.mask_for(to);
-                match apply_process_affinity(target_pid, desired_mask) {
+                let target_desc = self.topo.format_tier_target(to);
+                match apply_process_tier(target_pid, &self.topo, to) {
                     AffinityOutcome::Applied | AffinityOutcome::AlreadySet => {
                         info!(
-                            "[Dynamic] {} (PID {}) -> {} (0x{:016X}) | {}",
-                            entry.exe_name, target_pid, to, desired_mask, reason
+                            "[Dynamic] {} (PID {}) -> {} ({}) | {}",
+                            entry.exe_name, target_pid, to, target_desc, reason
                         );
                     }
                     AffinityOutcome::AccessDenied => {
                         entry.handle_denied = true;
                         entry.controller = ProcessController::new();
                         warn!(
-                            "[Dynamic] {} (PID {}) blocked SetProcessAffinityMask; switching to focus-scoped OS Core Parking fallback",
-                            entry.exe_name, target_pid
+                            "[Dynamic] {} (PID {}) blocked {}; switching to focus-scoped OS Core Parking fallback",
+                            entry.exe_name, target_pid, api_name
                         );
                         if fg_pid == Some(target_pid) {
                             if let Some(parking) = &mut self.parking {
@@ -1004,20 +1013,20 @@ impl ShimEngine {
                     }
                     AffinityOutcome::Failed(err) => {
                         warn!(
-                            "[Dynamic] SetProcessAffinityMask failed on {} (PID {}): Win32 error {}",
-                            entry.exe_name, target_pid, err
+                            "[Dynamic] {} failed on {} (PID {}): Win32 error {}",
+                            api_name, entry.exe_name, target_pid, err
                         );
                         entry.controller = ProcessController::new();
                     }
                 }
             }
             ControlDecision::Locked { tier, summary } => {
-                let desired_mask = self.topo.mask_for(tier);
-                match apply_process_affinity(target_pid, desired_mask) {
+                let target_desc = self.topo.format_tier_target(tier);
+                match apply_process_tier(target_pid, &self.topo, tier) {
                     AffinityOutcome::Applied | AffinityOutcome::AlreadySet => {
                         info!(
-                            "[Locked]  {} (PID {}) -> {} (0x{:016X}) | {}",
-                            entry.exe_name, target_pid, tier, desired_mask, summary
+                            "[Locked]  {} (PID {}) -> {} ({}) | {}",
+                            entry.exe_name, target_pid, tier, target_desc, summary
                         );
                     }
                     AffinityOutcome::AccessDenied => {
@@ -1026,8 +1035,8 @@ impl ShimEngine {
                     }
                     AffinityOutcome::Failed(err) => {
                         warn!(
-                            "[Locked] SetProcessAffinityMask failed on {} (PID {}): Win32 error {}",
-                            entry.exe_name, target_pid, err
+                            "[Locked] {} failed on {} (PID {}): Win32 error {}",
+                            api_name, entry.exe_name, target_pid, err
                         );
                         entry.controller = ProcessController::new();
                     }
@@ -1668,6 +1677,64 @@ mod tests {
                 ControlDecision::Hold(AllocationTier::FullSystem),
                 "NVIDIA Reflex ~116 FPS cap on 120 Hz display already meets panel demand"
             );
+        }
+    }
+
+    #[test]
+    fn handles_24t_ryzen9_6c_ccds_and_128t_192t_multi_group_threadrippers() {
+        // 1. 12C/24T Ryzen 9 (7900X / 9900X with 6C/12T CCDs):
+        //    15.5-thread UE5 animated shader compile (> 12 * 1.18 = 14.16T) stays unrestricted on 24T,
+        //    while an 8.2-thread starved 3D game contracts to 6C/6T SingleCcdPhysical.
+        let mut ctrl_24t = ProcessController::new();
+        let mut r9_shader = base_7970x_frame();
+        r9_shader.total_logical_threads = 24;
+        r9_shader.ccd_phys_cores = 6;
+        r9_shader.ccd_smt_threads = 12;
+        r9_shader.active_cpu_threads = 15.5;
+        for _ in 0..8 {
+            assert_eq!(
+                ctrl_24t.step(&r9_shader),
+                ControlDecision::Hold(AllocationTier::FullSystem)
+            );
+        }
+
+        let mut r9_game = r9_shader;
+        r9_game.active_cpu_threads = 8.2;
+        let mut r9_contracted = false;
+        for _ in 0..4 {
+            if let ControlDecision::Transition { to, reason } = ctrl_24t.step(&r9_game) {
+                assert_eq!(to, AllocationTier::SingleCcdPhysical);
+                assert!(reason.contains("on 24T"));
+                r9_contracted = true;
+            }
+        }
+        assert!(r9_contracted);
+
+        // 2. 64C/128T Threadripper 7980X / 9980X & 96C/192T PRO 7995WX / 9995WX:
+        //    Starved 3D scene on 128T/192T contracts to CCD1 8C/8T; 64-thread shader compile stays on FullSystem.
+        for total_threads in [128u32, 192u32] {
+            let mut ctrl_tr = ProcessController::new();
+            let mut tr_shader = base_7970x_frame();
+            tr_shader.total_logical_threads = total_threads;
+            tr_shader.active_cpu_threads = 64.0;
+            for _ in 0..6 {
+                assert_eq!(
+                    ctrl_tr.step(&tr_shader),
+                    ControlDecision::Hold(AllocationTier::FullSystem)
+                );
+            }
+
+            let mut tr_starved = base_7970x_frame();
+            tr_starved.total_logical_threads = total_threads;
+            let mut contracted = false;
+            for _ in 0..4 {
+                if let ControlDecision::Transition { to, reason } = ctrl_tr.step(&tr_starved) {
+                    assert_eq!(to, AllocationTier::SingleCcdPhysical);
+                    assert!(reason.contains(&format!("on {total_threads}T")));
+                    contracted = true;
+                }
+            }
+            assert!(contracted);
         }
     }
 }

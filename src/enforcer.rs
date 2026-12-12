@@ -1,3 +1,4 @@
+use crate::topology::{AllocationTier, CpuTopology};
 use anyhow::{bail, Result};
 use std::path::Path;
 use tracing::{info, warn};
@@ -13,8 +14,9 @@ use windows_sys::Win32::System::Power::{
     PowerGetActiveScheme, PowerReadACValueIndex, PowerSetActiveScheme, PowerWriteACValueIndex,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessAffinityMask, OpenProcess, QueryFullProcessImageNameW, SetProcessAffinityMask,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    GetProcessAffinityMask, GetProcessDefaultCpuSets, OpenProcess, QueryFullProcessImageNameW,
+    SetProcessAffinityMask, SetProcessDefaultCpuSets, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -170,6 +172,19 @@ pub fn query_process_exe_name(pid: u32) -> Option<String> {
         .map(|f| f.to_string_lossy().into_owned())
 }
 
+/// Applies `tier` to `pid`, automatically dispatching between:
+/// - Single-group `SetProcessAffinityMask` on `<=64T` systems (1 Processor Group), and
+/// - Multi-group `SetProcessDefaultCpuSets` on `>64T` systems (2+ Processor Groups, e.g. 128T / 192T),
+///   which works seamlessly across multi-group processes without `ERROR_INVALID_PARAMETER` (87) and
+///   restores full multi-group scheduling when cleared (`&[]`).
+pub fn apply_process_tier(pid: u32, topo: &CpuTopology, tier: AllocationTier) -> AffinityOutcome {
+    if topo.is_multi_group() {
+        apply_process_cpu_sets(pid, topo.cpu_set_ids_for(tier))
+    } else {
+        apply_process_affinity(pid, topo.mask_for(tier))
+    }
+}
+
 pub fn apply_process_affinity(pid: u32, desired_mask: u64) -> AffinityOutcome {
     let handle = unsafe {
         OpenProcess(
@@ -209,8 +224,81 @@ pub fn apply_process_affinity(pid: u32, desired_mask: u64) -> AffinityOutcome {
     }
 }
 
-/// Resets any currently restricted user processes back to `full_mask`.
-pub fn restore_all_process_affinities(full_mask: u64) -> usize {
+/// Applies or clears (`desired_cpu_sets = &[]`) Windows CPU Set restrictions on `pid`
+/// via `SetProcessDefaultCpuSets` (used for `>64T` multi-Processor-Group systems).
+pub fn apply_process_cpu_sets(pid: u32, desired_cpu_sets: &[u32]) -> AffinityOutcome {
+    let handle = unsafe {
+        let h = OpenProcess(
+            PROCESS_SET_LIMITED_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if !h.is_null() {
+            h
+        } else {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        }
+    };
+    if handle.is_null() {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_ACCESS_DENIED {
+            AffinityOutcome::AccessDenied
+        } else {
+            AffinityOutcome::Failed(err)
+        };
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut req_count: u32 = 0;
+    unsafe {
+        GetProcessDefaultCpuSets(handle, core::ptr::null_mut(), 0, &mut req_count);
+    }
+    if desired_cpu_sets.is_empty() && req_count == 0 {
+        return AffinityOutcome::AlreadySet;
+    }
+    if req_count > 0 && (req_count as usize) == desired_cpu_sets.len() {
+        let mut cur_ids = vec![0u32; req_count as usize];
+        let mut out_count: u32 = 0;
+        if unsafe {
+            GetProcessDefaultCpuSets(handle, cur_ids.as_mut_ptr(), req_count, &mut out_count)
+        } != 0
+            && (out_count as usize) == desired_cpu_sets.len()
+        {
+            cur_ids.sort_unstable();
+            let mut want_sorted = desired_cpu_sets.to_vec();
+            want_sorted.sort_unstable();
+            if cur_ids == want_sorted {
+                return AffinityOutcome::AlreadySet;
+            }
+        }
+    }
+
+    let (ptr, count) = if desired_cpu_sets.is_empty() {
+        (core::ptr::null(), 0u32)
+    } else {
+        (desired_cpu_sets.as_ptr(), desired_cpu_sets.len() as u32)
+    };
+
+    let ok = unsafe { SetProcessDefaultCpuSets(handle, ptr, count) };
+    if ok != 0 {
+        AffinityOutcome::Applied
+    } else {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            AffinityOutcome::AccessDenied
+        } else {
+            AffinityOutcome::Failed(err)
+        }
+    }
+}
+
+/// Resets any currently restricted user processes back to unrestricted `FullSystem`
+/// (using `SetProcessDefaultCpuSets(null, 0)` on `>64T` multi-group machines, or `full_mask` on `<=64T`).
+pub fn restore_all_process_tiers(topo: &CpuTopology) -> usize {
     let Ok(procs) = list_processes() else {
         return 0;
     };
@@ -219,7 +307,10 @@ pub fn restore_all_process_affinities(full_mask: u64) -> usize {
         if is_protected_os_process(p.pid, &p.exe_name) {
             continue;
         }
-        if matches!(apply_process_affinity(p.pid, full_mask), AffinityOutcome::Applied) {
+        if matches!(
+            apply_process_tier(p.pid, topo, AllocationTier::FullSystem),
+            AffinityOutcome::Applied
+        ) {
             restored += 1;
         }
     }
@@ -372,4 +463,82 @@ fn write_parking_bounds(scheme: &GUID, min_pct: u32, max_pct: u32) -> Result<()>
         bail!("PowerSetActiveScheme failed (Win32 error {rc2})");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    fn read_default_cpu_sets(pid: u32) -> Vec<u32> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            assert!(!h.is_null(), "OpenProcess should succeed on own child");
+            let _guard = HandleGuard(h);
+            let mut req: u32 = 0;
+            GetProcessDefaultCpuSets(h, core::ptr::null_mut(), 0, &mut req);
+            if req == 0 {
+                return Vec::new();
+            }
+            let mut ids = vec![0u32; req as usize];
+            let ok = GetProcessDefaultCpuSets(h, ids.as_mut_ptr(), req, &mut req);
+            assert_ne!(ok, 0);
+            ids.truncate(req as usize);
+            ids
+        }
+    }
+
+    #[test]
+    fn kernel_cpu_sets_apply_and_clear_round_trip() {
+        let topo = CpuTopology::discover().expect("host topology discovery");
+        let phys_sets = topo.cpu_set_ids_for(AllocationTier::SingleCcdPhysical);
+        let smt_sets = topo.cpu_set_ids_for(AllocationTier::SingleCcdSmt);
+        assert!(!phys_sets.is_empty());
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping 127.0.0.1 -n 6 > nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn dummy child process");
+        let pid = child.id();
+
+        // 1. Initially unrestricted (0 default CPU Sets)
+        assert!(read_default_cpu_sets(pid).is_empty());
+        assert_eq!(apply_process_cpu_sets(pid, &[]), AffinityOutcome::AlreadySet);
+
+        // 2. Constrain to CCD1 physical-only CPU Sets
+        assert_eq!(
+            apply_process_cpu_sets(pid, phys_sets),
+            AffinityOutcome::Applied
+        );
+        let mut active = read_default_cpu_sets(pid);
+        active.sort_unstable();
+        let mut expected = phys_sets.to_vec();
+        expected.sort_unstable();
+        assert_eq!(active, expected);
+
+        // 3. Idempotent re-apply returns AlreadySet
+        assert_eq!(
+            apply_process_cpu_sets(pid, phys_sets),
+            AffinityOutcome::AlreadySet
+        );
+
+        // 4. Step up to CCD1 SMT CPU Sets
+        if smt_sets.len() > phys_sets.len() {
+            assert_eq!(
+                apply_process_cpu_sets(pid, smt_sets),
+                AffinityOutcome::Applied
+            );
+            assert_eq!(read_default_cpu_sets(pid).len(), smt_sets.len());
+        }
+
+        // 5. Release back to FullSystem (&[]) -> clears all CPU Set constraints across all groups
+        assert_eq!(apply_process_cpu_sets(pid, &[]), AffinityOutcome::Applied);
+        assert!(read_default_cpu_sets(pid).is_empty());
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
