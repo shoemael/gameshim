@@ -1,6 +1,6 @@
 [package]
 name = "gameshim"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 default-run = "gameshim"
 authors = ["Digital Graffiti LLC <contact@digitalgraffiti.org>"]
