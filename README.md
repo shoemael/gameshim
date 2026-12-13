@@ -25,6 +25,10 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
 
 ## Download & Installation
 
+- **Windows Package Manager (`winget` — Full Administrator + DirectX ETW FPS Edition):**
+  ```powershell
+  winget install DigitalGraffitiLLC.GameShim
+  ```
 - **GitHub Releases (Full Administrator + DirectX ETW FPS Edition):**
   - Download **`GameShim-Setup-0.5.1-x64.exe`** or **`GameShim-0.5.1-portable-x64.zip`** from [**GitHub Releases**](https://github.com/shoemael/gameshim/releases).
   - Installs to `C:\Program Files\GameShim`, registers in *Windows Settings → Apps → Installed apps*, and optionally registers an elevated Windows Logon Scheduled Task so `GameShim` starts silently in the System Tray at login with zero UAC prompts.
