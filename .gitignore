@@ -1,5 +1,6 @@
 /target
 /dist
+/packaging
 *.pdb
 *.log
 *.lnk

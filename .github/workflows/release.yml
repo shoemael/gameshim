@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Installer, Portable ZIP & Store MSIX
+    name: Build Windows Installer & Portable ZIP
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -23,9 +23,42 @@ jobs:
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release packages
+      - name: Test and build release packages
         shell: pwsh
-        run: ./packaging/build-packages.ps1 -SkipSign
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+              throw "Could not parse version from Cargo.toml"
+          }
+          $Version = $Matches[1]
+
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+
+          cargo build --release --locked --bin gameshim
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --bin gameshim failed" }
+
+          cargo build --release --locked --bin gameshim-setup --features setup-installer
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --bin gameshim-setup failed" }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item -LiteralPath "target/release/gameshim-setup.exe" -Destination "dist/GameShim-Setup-${Version}-x64.exe"
+
+          $PortableDir = "target/portable-stage/GameShim"
+          New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
+          Copy-Item -LiteralPath "target/release/gameshim.exe" -Destination "$PortableDir/gameshim.exe"
+          Copy-Item -LiteralPath "README.md" -Destination "$PortableDir/README.md"
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory("target/portable-stage", "dist/GameShim-${Version}-portable-x64.zip")
+
+          $SumLines = Get-ChildItem -Path "dist" -File | Sort-Object Name | ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+          }
+          $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path "dist") "SHA256SUMS.txt"), $SumLines, $Utf8NoBom)
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -34,7 +67,6 @@ jobs:
           path: |
             dist/GameShim-Setup-*-x64.exe
             dist/GameShim-*-portable-x64.zip
-            dist/GameShim_*_x64.msix
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release

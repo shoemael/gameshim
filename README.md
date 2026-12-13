@@ -15,8 +15,8 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
   - Live hover tooltip and context-menu telemetry (`Active App`, `CCD Tier`, `GPU %`, `Watts`, `Temp`, and `FPS`).
   - One-click **`Dynamic Auto-Optimize`** pause/resume, **`Force Reset All to Full <N>T`**, **`Start Automatically at Login (Admin)`** (Task Scheduler logon registration with zero UAC prompt at boot), **`Open Activity Log (gameshim.log)`**, and **`About GameShim`** (Digital Graffiti LLC attribution & open-source notices).
 - **Multi-Processor-Group & Multi-CCD Architecture (`src/topology.rs`, `src/enforcer.rs`)**:
-  - Scales seamlessly from **`12C/24T` & `16C/32T` Ryzen 9** (including asymmetric `X3D` 3D V-Cache CCD preference) and **`24C/48T`–`32C/64T` Threadripper** up through multi-Processor-Group **`64C/128T` (`7980X`/`9980X`)** and **`96C/192T` (`7995WX`/`9995WX`)** workstations.
-  - Uses `GetLogicalProcessorInformationEx` + `GetSystemCpuSetInformation` across all Windows Processor Groups, automatically pairing the single-group `SetProcessAffinityMask` fast path on `<=64T` systems with lossless cross-group `SetProcessDefaultCpuSets` enforcement and `128T`/`192T` full-group restoration on `>64T` systems.
+  - Supports **`12C/24T` & `16C/32T` Ryzen 9** (including asymmetric `X3D` 3D V-Cache CCD selection) and **`24C/48T`–`32C/64T` Threadripper** up through multi-Processor-Group **`64C/128T` (`7980X`/`9980X`)** and **`96C/192T` (`7995WX`/`9995WX`)** workstations.
+  - Uses `GetLogicalProcessorInformationEx` + `GetSystemCpuSetInformation` across all Windows Processor Groups, pairing single-group `SetProcessAffinityMask` on `<=64T` systems with cross-group `SetProcessDefaultCpuSets` enforcement and `128T`/`192T` full-group restoration on `>64T` systems.
 - **Closed-Loop Dynamic Controller (`src/engine.rs`)**:
   - **Stays on `full_system` (`24T`–`192T`)** during desktop work, compiling, shader compilation bursts, pure CPU benchmarks (*3DMark CPU Profile*, *Time Spy* Stage 3 CPU Test), smooth `120 Hz`+ gameplay, and GPU-saturated workloads (*Steel Nomad*, *Port Royal*, path-traced *Cyberpunk 2077*).
   - **Contracts to `single_ccd_physical` (`8C/8T` or `6C/6T`)** within `1.0s` when an active `P0` 3D workload is starving the GPU due to cross-CCD / SMT overhead (e.g., *Time Spy* Graphics Tests 1 & 2, *Fire Strike Ultra* GT1).
@@ -25,7 +25,7 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
 
 ## Download & Installation
 
-- **Windows Package Manager (`winget` — Full Administrator + DirectX ETW FPS Edition):**
+- **Windows Package Manager (`winget`, Full Administrator + DirectX ETW FPS Edition):**
   ```powershell
   winget install DigitalGraffitiLLC.GameShim
   ```
@@ -50,8 +50,9 @@ Zero-configuration, closed-loop CCD/SMT topology controller and **Windows System
 # Safety reset: restore all process affinities and OS core parking to 100%
 .\target\release\gameshim.exe reset | Out-Host
 
-# Build release installer, portable archive, and MSIX packages into dist/
-.\packaging\build-packages.ps1
+# Build release daemon and standalone installer from source
+cargo build --release --bin gameshim
+cargo build --release --bin gameshim-setup --features setup-installer
 ```
 
 ---
