@@ -1,56 +1,54 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
-use windows_sys::Win32::Foundation::{
-    COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUNDSMALL,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    InvalidateRect, LineTo, MonitorFromPoint, MoveToEx, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HDC, HFONT, InvalidateRect,
+    LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipAddPathArcI, GdipClosePathFigure, GdipCreateBitmapFromStream, GdipCreateFromHDC,
-    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath,
-    GdipFillPath, GdipSetInterpolationMode, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
-    GdiplusStartup, GdiplusStartupInput, FillModeAlternate, GpBitmap, GpBrush, GpGraphics,
+    FillModeAlternate, GdipAddPathArcI, GdipClosePathFigure, GdipCreateBitmapFromStream,
+    GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush,
+    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI,
+    GdipDrawPath, GdipFillPath, GdipSetInterpolationMode, GdipSetPixelOffsetMode,
+    GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpGraphics,
     GpImage, GpPath, GpPen, InterpolationModeHighQualityBicubic, PixelOffsetModeHalf,
     SmoothingModeAntiAlias, UnitPixel,
 };
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW,
-    IDC_HAND, IMAGE_ICON, MB_ICONERROR, MB_OK, MSG, SM_CXICON, SM_CYICON, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HTCAPTION, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LoadCursorW, LoadImageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CYICON, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_POPUP,
 };
@@ -113,7 +111,9 @@ impl Drop for SetupState {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let silent = args.iter().any(|a| a == "/S" || a == "--silent" || a == "--quiet");
+    let silent = args
+        .iter()
+        .any(|a| a == "/S" || a == "--silent" || a == "--quiet");
     let already_elevated_flag = args.iter().any(|a| a == "--elevated");
 
     if unsafe { IsUserAnAdmin() == 0 } {
@@ -196,8 +196,7 @@ fn perform_installation(enable_login_startup: bool, launch_now: bool) -> Result<
     stop_existing_gameshim();
 
     let dir = install_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
 
     let target_exe = dir.join("gameshim.exe");
     std::fs::write(&target_exe, PAYLOAD_GAMESHIM_EXE)
@@ -227,8 +226,8 @@ fn create_start_menu_shortcut(target_exe: &Path, work_dir: &Path) {
     let Some(prog_data) = std::env::var_os("ProgramData") else {
         return;
     };
-    let lnk_path = PathBuf::from(prog_data)
-        .join(r"Microsoft\Windows\Start Menu\Programs\GameShim.lnk");
+    let lnk_path =
+        PathBuf::from(prog_data).join(r"Microsoft\Windows\Start Menu\Programs\GameShim.lnk");
     let ps = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
          $s = $ws.CreateShortcut('{}'); \
@@ -293,29 +292,33 @@ fn register_uninstaller(target_exe: &Path, install_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-unsafe fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
+fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
     let wname = to_wide(name);
     let wval = to_wide(value);
-    let _ = RegSetValueExW(
-        hkey,
-        wname.as_ptr(),
-        0,
-        REG_SZ,
-        wval.as_ptr() as *const u8,
-        (wval.len() * 2) as u32,
-    );
+    unsafe {
+        let _ = RegSetValueExW(
+            hkey,
+            wname.as_ptr(),
+            0,
+            REG_SZ,
+            wval.as_ptr() as *const u8,
+            (wval.len() * 2) as u32,
+        );
+    }
 }
 
-unsafe fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
+fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
     let wname = to_wide(name);
-    let _ = RegSetValueExW(
-        hkey,
-        wname.as_ptr(),
-        0,
-        REG_DWORD,
-        &value as *const u32 as *const u8,
-        core::mem::size_of::<u32>() as u32,
-    );
+    unsafe {
+        let _ = RegSetValueExW(
+            hkey,
+            wname.as_ptr(),
+            0,
+            REG_DWORD,
+            &value as *const u32 as *const u8,
+            core::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 fn ensure_gdiplus() {
@@ -331,19 +334,22 @@ fn ensure_gdiplus() {
     });
 }
 
-unsafe fn decode_bitmap(bytes: &[u8]) -> *mut GpBitmap {
-    let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+fn decode_bitmap(bytes: &[u8]) -> *mut GpBitmap {
+    let stream = unsafe { SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32) };
     if stream.is_null() {
         return core::ptr::null_mut();
     }
     let mut bmp: *mut GpBitmap = core::ptr::null_mut();
-    let status = GdipCreateBitmapFromStream(stream, &mut bmp);
-    let vtbl = *(stream as *const *const usize);
-    if !vtbl.is_null() {
-        let release_fn: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
-            core::mem::transmute(*vtbl.add(2));
-        release_fn(stream);
-    }
+    let status = unsafe {
+        let s = GdipCreateBitmapFromStream(stream, &mut bmp);
+        let vtbl = *(stream as *const *const usize);
+        if !vtbl.is_null() {
+            let release_fn: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                core::mem::transmute(*vtbl.add(2));
+            release_fn(stream);
+        }
+        s
+    };
     if status == 0 {
         bmp
     } else {
@@ -358,7 +364,7 @@ fn run_gui_installer() {
         let cls = to_wide("GameShimSetupWizardWindow");
         let icon = LoadImageW(
             hinst,
-            1usize as *const u16,
+            core::ptr::without_provenance::<u16>(1),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON).max(32),
             GetSystemMetrics(SM_CYICON).max(32),
@@ -482,9 +488,9 @@ unsafe extern "system" fn setup_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState };
     if !ptr.is_null() {
-        let st = &mut *ptr;
+        let st = unsafe { &mut *ptr };
         match msg {
             WM_ERASEBKGND => return 1,
             WM_SETCURSOR => {
@@ -493,7 +499,9 @@ unsafe extern "system" fn setup_wnd_proc(
                 } else {
                     IDC_ARROW
                 };
-                SetCursor(LoadCursorW(core::ptr::null_mut(), id));
+                unsafe {
+                    SetCursor(LoadCursorW(core::ptr::null_mut(), id));
+                }
                 return 1;
             }
             WM_MOUSEMOVE => {
@@ -504,14 +512,16 @@ unsafe extern "system" fn setup_wnd_proc(
                         hwndTrack: hwnd,
                         dwHoverTime: 0,
                     };
-                    if TrackMouseEvent(&mut tme) != 0 {
+                    if unsafe { TrackMouseEvent(&mut tme) } != 0 {
                         st.tracking_mouse = true;
                     }
                 }
                 let next = hit_test(st, point_from_lparam(lparam));
                 if next != st.hover {
                     st.hover = next;
-                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                    unsafe {
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
@@ -519,7 +529,9 @@ unsafe extern "system" fn setup_wnd_proc(
                 st.tracking_mouse = false;
                 if st.hover != HitItem::None {
                     st.hover = HitItem::None;
-                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                    unsafe {
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
@@ -529,8 +541,10 @@ unsafe extern "system" fn setup_wnd_proc(
                     st.pressed = hit;
                 } else {
                     st.pressed = HitItem::None;
-                    ReleaseCapture();
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    unsafe {
+                        ReleaseCapture();
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    }
                 }
                 return 0;
             }
@@ -545,11 +559,15 @@ unsafe extern "system" fn setup_wnd_proc(
                 match act {
                     HitItem::CheckStartup if st.stage == SetupStage::Configure => {
                         st.opt_startup = !st.opt_startup;
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
                     HitItem::CheckLaunchNow if st.stage == SetupStage::Configure => {
                         st.opt_launch_now = !st.opt_launch_now;
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
                     HitItem::PrimaryBtn => {
                         if st.stage == SetupStage::Configure {
@@ -557,89 +575,119 @@ unsafe extern "system" fn setup_wnd_proc(
                                 Ok(_) => {
                                     st.stage = SetupStage::Completed;
                                     st.hover = HitItem::None;
-                                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                                    unsafe {
+                                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                                    }
                                 }
                                 Err(e) => {
                                     let err_w = to_wide(&format!("Installation failed:\n\n{e:#}"));
                                     let cap_w = to_wide("GameShim Setup Error");
-                                    MessageBoxW(hwnd, err_w.as_ptr(), cap_w.as_ptr(), MB_OK | MB_ICONERROR);
+                                    unsafe {
+                                        MessageBoxW(
+                                            hwnd,
+                                            err_w.as_ptr(),
+                                            cap_w.as_ptr(),
+                                            MB_OK | MB_ICONERROR,
+                                        );
+                                    }
                                 }
                             }
                         } else {
-                            DestroyWindow(hwnd);
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
                         }
                     }
-                    HitItem::CancelBtn => {
+                    HitItem::CancelBtn => unsafe {
                         DestroyWindow(hwnd);
-                    }
+                    },
                     _ => {}
                 }
                 return 0;
             }
             WM_KEYDOWN => {
                 let vk = wparam as u16;
-                if vk == VK_ESCAPE {
-                    DestroyWindow(hwnd);
-                    return 0;
-                } else if vk == VK_RETURN && st.stage == SetupStage::Completed {
-                    DestroyWindow(hwnd);
+                if vk == VK_ESCAPE || (vk == VK_RETURN && st.stage == SetupStage::Completed) {
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
                     return 0;
                 }
             }
             WM_PAINT => {
-                let mut ps: PAINTSTRUCT = core::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut ps: PAINTSTRUCT = unsafe { core::mem::zeroed() };
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.is_null() {
                     let mut rc = empty_rect();
-                    GetClientRect(hwnd, &mut rc);
+                    unsafe {
+                        GetClientRect(hwnd, &mut rc);
+                    }
                     paint_installer(hdc, rc.right - rc.left, rc.bottom - rc.top, st);
                 }
-                EndPaint(hwnd, &ps);
+                unsafe {
+                    EndPaint(hwnd, &ps);
+                }
                 return 0;
             }
             WM_CLOSE => {
-                DestroyWindow(hwnd);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 return 0;
             }
             WM_DESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
-                PostQuitMessage(0);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ptr));
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
             _ => {}
         }
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
+    let (mem_dc, mem_bmp, old_bmp) = unsafe {
+        let dc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old = SelectObject(dc, bmp as _);
+        (dc, bmp, old)
+    };
 
     let dpi = st.dpi;
     let border = scale_px(6, dpi).max(4);
-    let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    let fb = CreateSolidBrush(rgb(26, 27, 30));
-    FillRect(mem_dc, &full, fb);
-    DeleteObject(fb as _);
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    unsafe {
+        let fb = CreateSolidBrush(rgb(26, 27, 30));
+        FillRect(mem_dc, &full, fb);
+        DeleteObject(fb as _);
+    }
 
     let mut gfx: *mut GpGraphics = core::ptr::null_mut();
-    if GdipCreateFromHDC(mem_dc, &mut gfx) == 0 && !gfx.is_null() {
-        GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
-        GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
-        GdipSetPixelOffsetMode(gfx, PixelOffsetModeHalf);
+    if unsafe { GdipCreateFromHDC(mem_dc, &mut gfx) } == 0 && !gfx.is_null() {
+        unsafe {
+            GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(gfx, PixelOffsetModeHalf);
 
-        if !st.bg_bitmap.is_null() {
-            GdipDrawImageRectI(
-                gfx,
-                st.bg_bitmap as *mut GpImage,
-                border,
-                border,
-                w - border * 2,
-                h - border * 2,
-            );
+            if !st.bg_bitmap.is_null() {
+                GdipDrawImageRectI(
+                    gfx,
+                    st.bg_bitmap as *mut GpImage,
+                    border,
+                    border,
+                    w - border * 2,
+                    h - border * 2,
+                );
+            }
         }
 
         // Top 76x76 logo
@@ -656,14 +704,16 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
             argb(120, 0, 0, 0),
         );
         if !st.logo_bitmap.is_null() {
-            GdipDrawImageRectI(
-                gfx,
-                st.logo_bitmap as *mut GpImage,
-                logo_x,
-                logo_y,
-                logo_sz,
-                logo_sz,
-            );
+            unsafe {
+                GdipDrawImageRectI(
+                    gfx,
+                    st.logo_bitmap as *mut GpImage,
+                    logo_x,
+                    logo_y,
+                    logo_sz,
+                    logo_sz,
+                );
+            }
         }
 
         // Dark options panel in the middle
@@ -706,40 +756,84 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
                 bottom: panel_y + scale_px(88, dpi),
             };
 
-            draw_checkbox(gfx, st.rc_startup.left, st.rc_startup.top + scale_px(5, dpi), dpi, st.opt_startup);
-            draw_checkbox(gfx, st.rc_launch.left, st.rc_launch.top + scale_px(5, dpi), dpi, st.opt_launch_now);
+            draw_checkbox(
+                gfx,
+                st.rc_startup.left,
+                st.rc_startup.top + scale_px(5, dpi),
+                dpi,
+                st.opt_startup,
+            );
+            draw_checkbox(
+                gfx,
+                st.rc_launch.left,
+                st.rc_launch.top + scale_px(5, dpi),
+                dpi,
+                st.opt_launch_now,
+            );
 
             let pw = scale_px(116, dpi);
             let cw = scale_px(92, dpi);
             let gap = scale_px(12, dpi);
             let sx = (w - (pw + gap + cw)) / 2;
-            st.rc_primary = RECT { left: sx, top: btn_y, right: sx + pw, bottom: btn_y + btn_h };
+            st.rc_primary = RECT {
+                left: sx,
+                top: btn_y,
+                right: sx + pw,
+                bottom: btn_y + btn_h,
+            };
             st.rc_cancel = RECT {
                 left: sx + pw + gap,
                 top: btn_y,
                 right: sx + pw + gap + cw,
                 bottom: btn_y + btn_h,
             };
-            draw_btn(gfx, &st.rc_primary, dpi, true, st.hover == HitItem::PrimaryBtn);
-            draw_btn(gfx, &st.rc_cancel, dpi, false, st.hover == HitItem::CancelBtn);
+            draw_btn(
+                gfx,
+                &st.rc_primary,
+                dpi,
+                true,
+                st.hover == HitItem::PrimaryBtn,
+            );
+            draw_btn(
+                gfx,
+                &st.rc_cancel,
+                dpi,
+                false,
+                st.hover == HitItem::CancelBtn,
+            );
         } else {
             st.rc_startup = empty_rect();
             st.rc_launch = empty_rect();
             st.rc_cancel = empty_rect();
             let fw = scale_px(116, dpi);
             let fx = (w - fw) / 2;
-            st.rc_primary = RECT { left: fx, top: btn_y, right: fx + fw, bottom: btn_y + btn_h };
-            draw_btn(gfx, &st.rc_primary, dpi, true, st.hover == HitItem::PrimaryBtn);
+            st.rc_primary = RECT {
+                left: fx,
+                top: btn_y,
+                right: fx + fw,
+                bottom: btn_y + btn_h,
+            };
+            draw_btn(
+                gfx,
+                &st.rc_primary,
+                dpi,
+                true,
+                st.hover == HitItem::PrimaryBtn,
+            );
         }
 
-        GdipDeleteGraphics(gfx);
+        unsafe {
+            GdipDeleteGraphics(gfx);
+        }
     }
 
     stroke_rect_gdi(mem_dc, 0, 0, w - 1, h - 1, rgb(62, 65, 72));
-    SetBkMode(mem_dc, TRANSPARENT as i32);
+    unsafe {
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+    }
 
     let font_title = create_font(scale_px(23, dpi), FW_BOLD as i32);
-    let old_font = SelectObject(mem_dc, font_title as _);
+    let old_font = unsafe { SelectObject(mem_dc, font_title as _) };
     let mut title_rc = RECT {
         left: scale_px(20, dpi),
         top: scale_px(99, dpi),
@@ -754,7 +848,9 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
     draw_outlined_center(mem_dc, &heading, &mut title_rc, rgb(255, 255, 255));
 
     let font_sub = create_font(scale_px(13, dpi), FW_SEMIBOLD as i32);
-    SelectObject(mem_dc, font_sub as _);
+    unsafe {
+        SelectObject(mem_dc, font_sub as _);
+    }
     let mut sub_rc = RECT {
         left: scale_px(20, dpi),
         top: scale_px(131, dpi),
@@ -765,7 +861,6 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
     draw_outlined_center(mem_dc, &sub_txt, &mut sub_rc, rgb(238, 242, 248));
 
     if st.stage == SetupStage::Configure {
-        SetTextColor(mem_dc, rgb(245, 247, 252));
         let box_offset = scale_px(28, dpi);
         let mut r1 = RECT {
             left: st.rc_startup.left + box_offset,
@@ -774,8 +869,6 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
             bottom: st.rc_startup.bottom,
         };
         let t1 = to_wide("Start automatically at Windows login (Admin + FPS)");
-        DrawTextW(mem_dc, t1.as_ptr(), -1, &mut r1, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
         let mut r2 = RECT {
             left: st.rc_launch.left + box_offset,
             top: st.rc_launch.top,
@@ -783,19 +876,47 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
             bottom: st.rc_launch.bottom,
         };
         let t2 = to_wide("Launch GameShim in System Tray now");
-        DrawTextW(mem_dc, t2.as_ptr(), -1, &mut r2, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
         let mut rp = st.rc_primary;
         let tp = to_wide("Install");
-        SetTextColor(mem_dc, rgb(12, 22, 18));
-        DrawTextW(mem_dc, tp.as_ptr(), -1, &mut rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
         let mut rc = st.rc_cancel;
         let tc = to_wide("Cancel");
-        SetTextColor(mem_dc, rgb(245, 247, 252));
-        DrawTextW(mem_dc, tc.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        unsafe {
+            SetTextColor(mem_dc, rgb(245, 247, 252));
+            DrawTextW(
+                mem_dc,
+                t1.as_ptr(),
+                -1,
+                &mut r1,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            DrawTextW(
+                mem_dc,
+                t2.as_ptr(),
+                -1,
+                &mut r2,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            SetTextColor(mem_dc, rgb(12, 22, 18));
+            DrawTextW(
+                mem_dc,
+                tp.as_ptr(),
+                -1,
+                &mut rp,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            SetTextColor(mem_dc, rgb(245, 247, 252));
+            DrawTextW(
+                mem_dc,
+                tc.as_ptr(),
+                -1,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
     } else {
-        SetTextColor(mem_dc, rgb(240, 244, 250));
         let mut msg_rc = RECT {
             left: scale_px(46, dpi),
             top: scale_px(184, dpi),
@@ -805,55 +926,71 @@ unsafe fn paint_installer(hdc: HDC, w: i32, h: i32, st: &mut SetupState) {
         let done_msg = to_wide(
             "GameShim has been installed to Program Files and registered in Windows Installed Apps.",
         );
-        DrawTextW(
-            mem_dc,
-            done_msg.as_ptr(),
-            -1,
-            &mut msg_rc,
-            DT_CENTER | 0x0010 /* DT_WORDBREAK */ | DT_NOPREFIX,
-        );
-
         let mut rp = st.rc_primary;
         let tp = to_wide("Finish");
-        SetTextColor(mem_dc, rgb(12, 22, 18));
-        DrawTextW(mem_dc, tp.as_ptr(), -1, &mut rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        unsafe {
+            SetTextColor(mem_dc, rgb(240, 244, 250));
+            DrawTextW(
+                mem_dc,
+                done_msg.as_ptr(),
+                -1,
+                &mut msg_rc,
+                DT_CENTER | 0x0010 /* DT_WORDBREAK */ | DT_NOPREFIX,
+            );
+
+            SetTextColor(mem_dc, rgb(12, 22, 18));
+            DrawTextW(
+                mem_dc,
+                tp.as_ptr(),
+                -1,
+                &mut rp,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
     }
 
-    SelectObject(mem_dc, old_font);
-    DeleteObject(font_title as _);
-    DeleteObject(font_sub as _);
+    unsafe {
+        SelectObject(mem_dc, old_font);
+        DeleteObject(font_title as _);
+        DeleteObject(font_sub as _);
 
-    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp as _);
-    DeleteDC(mem_dc);
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp as _);
+        DeleteDC(mem_dc);
+    }
 }
 
-unsafe fn draw_checkbox(gfx: *mut GpGraphics, x: i32, y: i32, dpi: u32, checked: bool) {
+fn draw_checkbox(gfx: *mut GpGraphics, x: i32, y: i32, dpi: u32, checked: bool) {
     let sz = scale_px(18, dpi);
     let r = scale_px(4, dpi);
     if checked {
         fill_rounded(gfx, x, y, sz, sz, r, argb(255, 32, 224, 152));
         stroke_rounded(gfx, x, y, sz, sz, r, argb(255, 80, 245, 180));
-        let mut pen: *mut GpPen = core::ptr::null_mut();
-        if GdipCreatePen1(argb(255, 12, 24, 18), 2.2, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-            windows_sys::Win32::Graphics::GdiPlus::GdipDrawLineI(
-                gfx,
-                pen,
-                x + scale_px(4, dpi),
-                y + scale_px(9, dpi),
-                x + scale_px(8, dpi),
-                y + scale_px(13, dpi),
-            );
-            windows_sys::Win32::Graphics::GdiPlus::GdipDrawLineI(
-                gfx,
-                pen,
-                x + scale_px(8, dpi),
-                y + scale_px(13, dpi),
-                x + scale_px(14, dpi),
-                y + scale_px(5, dpi),
-            );
-            GdipDeletePen(pen);
+        unsafe {
+            let mut pen: *mut GpPen = core::ptr::null_mut();
+            if GdipCreatePen1(argb(255, 12, 24, 18), 2.2, UnitPixel, &mut pen) == 0
+                && !pen.is_null()
+            {
+                windows_sys::Win32::Graphics::GdiPlus::GdipDrawLineI(
+                    gfx,
+                    pen,
+                    x + scale_px(4, dpi),
+                    y + scale_px(9, dpi),
+                    x + scale_px(8, dpi),
+                    y + scale_px(13, dpi),
+                );
+                windows_sys::Win32::Graphics::GdiPlus::GdipDrawLineI(
+                    gfx,
+                    pen,
+                    x + scale_px(8, dpi),
+                    y + scale_px(13, dpi),
+                    x + scale_px(14, dpi),
+                    y + scale_px(5, dpi),
+                );
+                GdipDeletePen(pen);
+            }
         }
     } else {
         fill_rounded(gfx, x, y, sz, sz, r, argb(200, 34, 37, 44));
@@ -861,7 +998,7 @@ unsafe fn draw_checkbox(gfx: *mut GpGraphics, x: i32, y: i32, dpi: u32, checked:
     }
 }
 
-unsafe fn draw_btn(gfx: *mut GpGraphics, rc: &RECT, dpi: u32, primary: bool, hovered: bool) {
+fn draw_btn(gfx: *mut GpGraphics, rc: &RECT, dpi: u32, primary: bool, hovered: bool) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
     let r = scale_px(5, dpi);
@@ -880,92 +1017,126 @@ unsafe fn draw_btn(gfx: *mut GpGraphics, rc: &RECT, dpi: u32, primary: bool, hov
     stroke_rounded(gfx, rc.left, rc.top, w, h, r, border);
 }
 
-unsafe fn build_path(x: i32, y: i32, w: i32, h: i32, radius: i32) -> *mut GpPath {
+fn build_path(x: i32, y: i32, w: i32, h: i32, radius: i32) -> *mut GpPath {
     let mut path: *mut GpPath = core::ptr::null_mut();
-    if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
-        return core::ptr::null_mut();
-    }
     let d = (radius * 2).min(w).min(h).max(2);
-    GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
+    unsafe {
+        if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
+            return core::ptr::null_mut();
+        }
+        GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    }
     path
 }
 
-unsafe fn fill_rounded(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+fn fill_rounded(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
     let path = build_path(x, y, w, h, r);
     if path.is_null() {
         return;
     }
-    let mut b: *mut core::ffi::c_void = core::ptr::null_mut();
-    if GdipCreateSolidFill(c, &mut b as *mut _ as *mut _) == 0 && !b.is_null() {
-        GdipFillPath(gfx, b as *mut GpBrush, path);
-        GdipDeleteBrush(b as *mut GpBrush);
+    unsafe {
+        let mut b: *mut core::ffi::c_void = core::ptr::null_mut();
+        if GdipCreateSolidFill(c, &mut b as *mut _ as *mut _) == 0 && !b.is_null() {
+            GdipFillPath(gfx, b as *mut GpBrush, path);
+            GdipDeleteBrush(b as *mut GpBrush);
+        }
+        GdipDeletePath(path);
     }
-    GdipDeletePath(path);
 }
 
-unsafe fn stroke_rounded(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+fn stroke_rounded(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
     let path = build_path(x, y, w, h, r);
     if path.is_null() {
         return;
     }
-    let mut p: *mut GpPen = core::ptr::null_mut();
-    if GdipCreatePen1(c, 1.0, UnitPixel, &mut p) == 0 && !p.is_null() {
-        GdipDrawPath(gfx, p, path);
-        GdipDeletePen(p);
+    unsafe {
+        let mut p: *mut GpPen = core::ptr::null_mut();
+        if GdipCreatePen1(c, 1.0, UnitPixel, &mut p) == 0 && !p.is_null() {
+            GdipDrawPath(gfx, p, path);
+            GdipDeletePen(p);
+        }
+        GdipDeletePath(path);
     }
-    GdipDeletePath(path);
 }
 
-unsafe fn stroke_rect_gdi(hdc: HDC, l: i32, t: i32, r: i32, b: i32, c: COLORREF) {
-    let pen = CreatePen(PS_SOLID, 1, c);
-    let old = SelectObject(hdc, pen as _);
-    MoveToEx(hdc, l, t, core::ptr::null_mut());
-    LineTo(hdc, r, t);
-    LineTo(hdc, r, b);
-    LineTo(hdc, l, b);
-    LineTo(hdc, l, t);
-    SelectObject(hdc, old);
-    DeleteObject(pen as _);
+fn stroke_rect_gdi(hdc: HDC, l: i32, t: i32, r: i32, b: i32, c: COLORREF) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 1, c);
+        let old = SelectObject(hdc, pen as _);
+        MoveToEx(hdc, l, t, core::ptr::null_mut());
+        LineTo(hdc, r, t);
+        LineTo(hdc, r, b);
+        LineTo(hdc, l, b);
+        LineTo(hdc, l, t);
+        SelectObject(hdc, old);
+        DeleteObject(pen as _);
+    }
 }
 
-unsafe fn create_font(px: i32, weight: i32) -> HFONT {
+fn create_font(px: i32, weight: i32) -> HFONT {
     let face = to_wide("Segoe UI");
-    CreateFontW(
-        -px,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        FF_DONTCARE as u32,
-        face.as_ptr(),
-    )
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    }
 }
 
-unsafe fn draw_outlined_center(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
+fn draw_outlined_center(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
     let wide = to_wide(text);
-    SetTextColor(hdc, rgb(8, 9, 12));
-    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2)] {
-        let mut s = RECT {
-            left: rc.left + dx,
-            top: rc.top + dy,
-            right: rc.right + dx,
-            bottom: rc.bottom + dy,
-        };
-        DrawTextW(hdc, wide.as_ptr(), -1, &mut s, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    unsafe {
+        SetTextColor(hdc, rgb(8, 9, 12));
+        for (dx, dy) in [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+            (0, 2),
+        ] {
+            let mut s = RECT {
+                left: rc.left + dx,
+                top: rc.top + dy,
+                right: rc.right + dx,
+                bottom: rc.bottom + dy,
+            };
+            DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut s,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        SetTextColor(hdc, fg);
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
     }
-    SetTextColor(hdc, fg);
-    DrawTextW(hdc, wide.as_ptr(), -1, rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 fn hit_test(st: &SetupState, pt: POINT) -> HitItem {
@@ -983,7 +1154,12 @@ fn hit_test(st: &SetupState, pt: POINT) -> HitItem {
 }
 
 const fn empty_rect() -> RECT {
-    RECT { left: 0, top: 0, right: 0, bottom: 0 }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }
 }
 
 const fn point_from_lparam(lparam: LPARAM) -> POINT {

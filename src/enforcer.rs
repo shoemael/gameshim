@@ -1,24 +1,24 @@
 use crate::topology::{AllocationTier, CpuTopology};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::path::Path;
 use tracing::{info, warn};
-use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     MAX_PATH,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Power::{
     PowerGetActiveScheme, PowerReadACValueIndex, PowerSetActiveScheme, PowerWriteACValueIndex,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessAffinityMask, GetProcessDefaultCpuSets, OpenProcess, QueryFullProcessImageNameW,
-    SetProcessAffinityMask, SetProcessDefaultCpuSets, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
+    GetProcessAffinityMask, GetProcessDefaultCpuSets, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SetProcessAffinityMask, SetProcessDefaultCpuSets,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::core::GUID;
 
 /// Processor Power Management Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00
 const GUID_SUB_PROCESSOR: GUID = GUID {
@@ -333,14 +333,12 @@ impl CoreParkingController {
         let mut orig_max = read_ac_value(&scheme_guid, &GUID_CPMAXCORES).unwrap_or(100);
 
         // Startup crash recovery: if a prior hard power loss left CPMAXCORES < 100%, restore 100% immediately.
-        if orig_max < 100 {
-            if write_parking_bounds(&scheme_guid, orig_min, 100).is_ok() {
-                info!(
-                    "Startup recovery: restored OS Core Parking (CPMAXCORES) from {}% -> 100%",
-                    orig_max
-                );
-                orig_max = 100;
-            }
+        if orig_max < 100 && write_parking_bounds(&scheme_guid, orig_min, 100).is_ok() {
+            info!(
+                "Startup recovery: restored OS Core Parking (CPMAXCORES) from {}% -> 100%",
+                orig_max
+            );
+            orig_max = 100;
         }
 
         Ok(Self {
@@ -398,10 +396,10 @@ impl CoreParkingController {
 
 impl Drop for CoreParkingController {
     fn drop(&mut self) {
-        if self.currently_parked {
-            if let Err(e) = self.restore() {
-                warn!("Failed to restore OS core parking during shutdown: {e:#}");
-            }
+        if self.currently_parked
+            && let Err(e) = self.restore()
+        {
+            warn!("Failed to restore OS core parking during shutdown: {e:#}");
         }
     }
 }
@@ -506,7 +504,10 @@ mod tests {
 
         // 1. Initially unrestricted (0 default CPU Sets)
         assert!(read_default_cpu_sets(pid).is_empty());
-        assert_eq!(apply_process_cpu_sets(pid, &[]), AffinityOutcome::AlreadySet);
+        assert_eq!(
+            apply_process_cpu_sets(pid, &[]),
+            AffinityOutcome::AlreadySet
+        );
 
         // 2. Constrain to CCD1 physical-only CPU Sets
         assert_eq!(

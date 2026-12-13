@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
+use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor};
 use nvml_wrapper::enums::device::UsedGpuMemory;
-use nvml_wrapper::Nvml;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -63,10 +63,19 @@ impl GpuTelemetry {
         let util = dev.utilization_rates().ok();
         let gpu_util_pct = util.as_ref().map(|u| u.gpu).unwrap_or(0);
         let mem_util_pct = util.as_ref().map(|u| u.memory).unwrap_or(0);
-        let enc_util_pct = dev.encoder_utilization().map(|u| u.utilization).unwrap_or(0);
-        let dec_util_pct = dev.decoder_utilization().map(|u| u.utilization).unwrap_or(0);
+        let enc_util_pct = dev
+            .encoder_utilization()
+            .map(|u| u.utilization)
+            .unwrap_or(0);
+        let dec_util_pct = dev
+            .decoder_utilization()
+            .map(|u| u.utilization)
+            .unwrap_or(0);
 
-        let power_watts = dev.power_usage().map(|mw| mw as f32 / 1000.0).unwrap_or(0.0);
+        let power_watts = dev
+            .power_usage()
+            .map(|mw| mw as f32 / 1000.0)
+            .unwrap_or(0.0);
         let power_limit_watts = dev
             .enforced_power_limit()
             .map(|mw| mw as f32 / 1000.0)

@@ -3,15 +3,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::debug;
-use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-    CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EVENT_TRACE_TYPE_START, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_TYPE_START, EnableTraceEx2, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
+    ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
+use windows_sys::core::GUID;
 
 /// Microsoft-Windows-DXGI provider: {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}
 const GUID_DXGI: GUID = GUID {
@@ -93,7 +93,10 @@ impl PresentTracker {
     /// Starts the real-time ETW Present session if process privileges permit (Administrator / Performance Log Users).
     /// Returns `None` cleanly when running unprivileged so NVML + CPU telemetry continue uninterrupted.
     pub fn try_start() -> Option<Self> {
-        let mut session_name_utf16: Vec<u16> = SESSION_NAME.encode_utf16().chain(core::iter::once(0)).collect();
+        let mut session_name_utf16: Vec<u16> = SESSION_NAME
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
 
         // Clean up any leftover session from an earlier abnormal termination.
         let mut stop_buf = TracePropertiesBuffer::new();
@@ -117,9 +120,13 @@ impl PresentTracker {
         };
         if rc != 0 {
             if rc == ERROR_ACCESS_DENIED {
-                debug!("ETW Present session requires Administrator rights; running on NVML + CPU telemetry");
+                debug!(
+                    "ETW Present session requires Administrator rights; running on NVML + CPU telemetry"
+                );
             } else {
-                debug!("StartTraceW returned Win32 error {rc}; continuing without ETW Present telemetry");
+                debug!(
+                    "StartTraceW returned Win32 error {rc}; continuing without ETW Present telemetry"
+                );
             }
             return None;
         }
@@ -203,7 +210,8 @@ impl PresentTracker {
         map.retain(|_, h| now.duration_since(h.last_seen) < Duration::from_secs(3));
 
         let hist = map.get(&pid)?;
-        if now.duration_since(hist.last_seen) > Duration::from_millis(1200) || hist.frames.len() < 6 {
+        if now.duration_since(hist.last_seen) > Duration::from_millis(1200) || hist.frames.len() < 6
+        {
             return None;
         }
 
@@ -251,8 +259,10 @@ impl PresentTracker {
 
 impl Drop for PresentTracker {
     fn drop(&mut self) {
-        let session_name_utf16: Vec<u16> =
-            SESSION_NAME.encode_utf16().chain(core::iter::once(0)).collect();
+        let session_name_utf16: Vec<u16> = SESSION_NAME
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
         unsafe {
             let _ = CloseTrace(self.trace_handle);
             let mut stop_buf = TracePropertiesBuffer::new();
@@ -273,7 +283,7 @@ unsafe extern "system" fn present_event_callback(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
     }
-    let rec = &*record;
+    let rec = unsafe { &*record };
     if rec.UserContext.is_null() {
         return;
     }
@@ -295,7 +305,7 @@ unsafe extern "system" fn present_event_callback(record: *mut EVENT_RECORD) {
         return;
     }
     let ts_100ns = rec.EventHeader.TimeStamp;
-    let shared = &*(rec.UserContext as *const SharedPresentMap);
+    let shared = unsafe { &*(rec.UserContext as *const SharedPresentMap) };
     if let Ok(mut map) = shared.lock() {
         let now = Instant::now();
         let entry = map.entry(pid).or_insert_with(|| PidPresentHistory {

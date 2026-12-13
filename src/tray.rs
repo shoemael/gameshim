@@ -4,29 +4,30 @@ use crate::startup::{
     open_windows_startup_settings,
 };
 use crate::topology::CpuTopology;
-use anyhow::{bail, Result};
-use std::path::PathBuf;
+use anyhow::{Result, bail};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{error, info, warn};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
-    IsUserAnAdmin, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    IsUserAnAdmin, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadIconW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON,
-    IDI_APPLICATION, IMAGE_ICON, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-    SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LoadIconW, LoadImageW, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, SetForegroundWindow,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER,
+    WNDCLASSW,
 };
 
 const TRAY_ICON_UID: u32 = 1;
@@ -123,10 +124,7 @@ impl TrayBridge {
     }
 
     pub fn read_snapshot(&self) -> TrayStatusSnapshot {
-        self.snapshot
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
 
@@ -164,7 +162,10 @@ pub fn relaunch_self_elevated_with_args(args: &str) -> Result<()> {
         )
     };
     if (rc as isize) <= 32 {
-        bail!("UAC elevation was cancelled or failed (ShellExecuteW code {})", rc as isize);
+        bail!(
+            "UAC elevation was cancelled or failed (ShellExecuteW code {})",
+            rc as isize
+        );
     }
     Ok(())
 }
@@ -227,8 +228,7 @@ pub fn run_tray_daemon(topo: CpuTopology, poll_ms: u64, log_path: PathBuf) -> Re
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(core::ptr::null()) };
     let class_name = to_wide("GameShimTrayHiddenWindow");
-    let taskbar_created_msg =
-        unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
 
     let wc = WNDCLASSW {
         style: 0,
@@ -292,8 +292,8 @@ pub fn run_tray_daemon(topo: CpuTopology, poll_ms: u64, log_path: PathBuf) -> Re
     let engine_hwnd_raw = hwnd as isize;
     let worker = std::thread::Builder::new()
         .name("gameshim-engine".into())
-        .spawn(move || {
-            match ShimEngine::new_with_tray(topo, poll_ms, Some(engine_bridge)) {
+        .spawn(
+            move || match ShimEngine::new_with_tray(topo, poll_ms, Some(engine_bridge)) {
                 Ok(mut engine) => {
                     if let Err(e) = engine.run_loop(engine_running) {
                         error!("ShimEngine terminated with error: {e:#}");
@@ -305,8 +305,8 @@ pub fn run_tray_daemon(topo: CpuTopology, poll_ms: u64, log_path: PathBuf) -> Re
                         let _ = PostMessageW(engine_hwnd_raw as HWND, WM_CLOSE, 0, 0);
                     }
                 }
-            }
-        })?;
+            },
+        )?;
 
     info!(
         "GameShim v{} running in Windows System Tray (log: {}).",
@@ -327,8 +327,8 @@ pub fn run_tray_daemon(topo: CpuTopology, poll_ms: u64, log_path: PathBuf) -> Re
     running.store(false, Ordering::Relaxed);
     let _ = worker.join();
 
+    remove_notify_icon(hwnd);
     unsafe {
-        remove_notify_icon(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(ctx_ptr));
     }
@@ -342,9 +342,9 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowContext;
+    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowContext };
     if !ctx_ptr.is_null() {
-        let ctx = &*ctx_ptr;
+        let ctx = unsafe { &*ctx_ptr };
 
         if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
             // Explorer restarted -> re-add our tray icon automatically
@@ -391,7 +391,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                     CMD_TOGGLE_STARTUP => {
                         if is_running_as_msix() {
-                            info!("[Tray] Opening Windows Settings -> Apps -> Startup for MSIX StartupTask");
+                            info!(
+                                "[Tray] Opening Windows Settings -> Apps -> Startup for MSIX StartupTask"
+                            );
                             open_windows_startup_settings();
                         } else if is_startup_enabled() {
                             match disable_startup() {
@@ -418,7 +420,9 @@ unsafe extern "system" fn tray_wnd_proc(
                         info!("[Tray] Quit selected by user; shutting down cleanly...");
                         crate::about::close_about_window_if_open();
                         ctx.bridge.running.store(false, Ordering::Relaxed);
-                        DestroyWindow(hwnd);
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
                     }
                     _ => {}
                 }
@@ -426,22 +430,26 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_CLOSE => {
                 ctx.bridge.running.store(false, Ordering::Relaxed);
-                DestroyWindow(hwnd);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 return 0;
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                unsafe {
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
             _ => {}
         }
     }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
-    let menu = CreatePopupMenu();
+fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
+    let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
     }
@@ -470,50 +478,51 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &WindowContext) {
     let about_label = to_wide("About GameShim");
     let quit_label = to_wide("Quit GameShim");
 
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, gpu_line.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
-
     let auto_flags = if !is_paused {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING
     };
-    AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTO, auto_label.as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_FORCE_RESET, reset_label.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
-
     let startup_flags = if startup_on {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING
     };
-    AppendMenuW(
-        menu,
-        startup_flags,
-        CMD_TOGGLE_STARTUP,
-        startup_label.as_ptr(),
-    );
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, log_label.as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_ABOUT, about_label.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
-    AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_label.as_ptr());
 
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    // Required by Win32 so clicking outside the popup menu dismisses it cleanly.
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        core::ptr::null(),
-    );
-    let _ = PostMessageW(hwnd, 0, 0, 0);
-    DestroyMenu(menu);
+    unsafe {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, gpu_line.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTO, auto_label.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_FORCE_RESET, reset_label.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(
+            menu,
+            startup_flags,
+            CMD_TOGGLE_STARTUP,
+            startup_label.as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, log_label.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_ABOUT, about_label.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_label.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // Required by Win32 so clicking outside the popup menu dismisses it cleanly.
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            core::ptr::null(),
+        );
+        let _ = PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+    }
 }
 
 fn update_notify_icon(hwnd: HWND, ctx: &WindowContext, add: bool) {
@@ -540,12 +549,14 @@ fn update_notify_icon(hwnd: HWND, ctx: &WindowContext, add: bool) {
     }
 }
 
-unsafe fn remove_notify_icon(hwnd: HWND) {
-    let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+fn remove_notify_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { core::mem::zeroed() };
     nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_UID;
-    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 }
 
 fn load_embedded_icon(hinst: HINSTANCE, res_id: u16) -> HICON {
@@ -554,7 +565,7 @@ fn load_embedded_icon(hinst: HINSTANCE, res_id: u16) -> HICON {
         let cy = GetSystemMetrics(SM_CYSMICON).max(16);
         let h = LoadImageW(
             hinst,
-            res_id as usize as *const u16,
+            core::ptr::without_provenance::<u16>(res_id as usize),
             IMAGE_ICON,
             cx,
             cy,
@@ -567,7 +578,7 @@ fn load_embedded_icon(hinst: HINSTANCE, res_id: u16) -> HICON {
     }
 }
 
-fn open_file_in_shell(path: &PathBuf) {
+fn open_file_in_shell(path: &Path) {
     let verb = to_wide("open");
     let target = to_wide(&path.to_string_lossy());
     unsafe {

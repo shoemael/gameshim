@@ -1,15 +1,15 @@
 use crate::enforcer::{
-    apply_process_tier, foreground_process, is_protected_os_process, list_processes,
-    restore_all_process_tiers, AffinityOutcome, CoreParkingController, ProcEntry,
+    AffinityOutcome, CoreParkingController, ProcEntry, apply_process_tier, foreground_process,
+    is_protected_os_process, list_processes, restore_all_process_tiers,
 };
 use crate::present::{PresentStats, PresentTracker};
 use crate::telemetry::{CpuTracker, GpuSnapshot, GpuTelemetry};
-use crate::topology::{query_display_refresh_hz, AllocationTier, CpuTopology};
+use crate::topology::{AllocationTier, CpuTopology, query_display_refresh_hz};
 use crate::tray::{TrayBridge, TrayStatusSnapshot, TrayVisualState};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -133,12 +133,12 @@ impl WindowAccumulator {
         self.power_sum += frame.power_watts;
         self.util_sum += frame.gpu_util_pct as f32;
         self.threads_sum += frame.active_cpu_threads;
-        if let Some(p) = frame.present {
-            if p.fps > 1.0 {
-                self.fps_sum += p.fps;
-                self.low_fps_sum += p.one_pct_low_fps;
-                self.fps_ticks += 1;
-            }
+        if let Some(p) = frame.present
+            && p.fps > 1.0
+        {
+            self.fps_sum += p.fps;
+            self.low_fps_sum += p.one_pct_low_fps;
+            self.fps_ticks += 1;
         }
     }
 
@@ -233,10 +233,10 @@ pub struct ProcessController {
 
 fn cooldown_ticks_for_streak(streak: u32) -> u32 {
     match streak {
-        0 | 1 => COOLDOWN_BASE_TICKS,       // 6s
-        2 => COOLDOWN_BASE_TICKS * 4,       // 24s
-        3 => COOLDOWN_BASE_TICKS * 15,      // 90s
-        _ => COOLDOWN_BASE_TICKS * 50,      // 300s (5m) until scene load shifts
+        0 | 1 => COOLDOWN_BASE_TICKS,  // 6s
+        2 => COOLDOWN_BASE_TICKS * 4,  // 24s
+        3 => COOLDOWN_BASE_TICKS * 15, // 90s
+        _ => COOLDOWN_BASE_TICKS * 50, // 300s (5m) until scene load shifts
     }
 }
 
@@ -273,11 +273,11 @@ impl ProcessController {
                 if !frame.is_active_3d_demand() {
                     self.no_gain_streak = 0;
                     self.last_no_gain_anchor = None;
-                } else if let Some(prev_anchor) = &self.last_no_gain_anchor {
-                    if scene_shifted_from_anchor(frame, prev_anchor) {
-                        self.no_gain_streak = 0;
-                        self.last_no_gain_anchor = None;
-                    }
+                } else if let Some(prev_anchor) = &self.last_no_gain_anchor
+                    && scene_shifted_from_anchor(frame, prev_anchor)
+                {
+                    self.no_gain_streak = 0;
+                    self.last_no_gain_anchor = None;
                 }
 
                 let eligible_starved = frame.is_active_3d_demand()
@@ -360,8 +360,7 @@ impl ProcessController {
                 if *ticks >= EVAL_WARMUP_TICKS + EVAL_SAMPLE_TICKS {
                     let phys = acc.average();
                     let base = *baseline;
-                    let phys_core_sat =
-                        phys.active_threads / (frame.ccd_phys_cores.max(1) as f32);
+                    let phys_core_sat = phys.active_threads / (frame.ccd_phys_cores.max(1) as f32);
 
                     // If all physical cores on CCD1 are saturated (>=80%) AND GPU still has headroom (<90%),
                     // test unlocking SMT sibling threads inside CCD1 before deciding.
@@ -443,8 +442,9 @@ impl ProcessController {
                         };
                         return ControlDecision::Transition {
                             to: AllocationTier::FullSystem,
-                            reason: "3D demand ended during SMT evaluation -> restoring full_system"
-                                .into(),
+                            reason:
+                                "3D demand ended during SMT evaluation -> restoring full_system"
+                                    .into(),
                         };
                     }
                     return ControlDecision::Hold(AllocationTier::SingleCcdSmt);
@@ -463,7 +463,11 @@ impl ProcessController {
 
                     // Require SMT to beat Physical-only by >=3% to justify enabling sibling threads.
                     let (best_tier, best_avg, note) = if improved_over(&smt, &phys_avg, 1.03, 4.0) {
-                        (AllocationTier::SingleCcdSmt, smt, Some("SMT outperformed physical-only"))
+                        (
+                            AllocationTier::SingleCcdSmt,
+                            smt,
+                            Some("SMT outperformed physical-only"),
+                        )
                     } else {
                         (
                             AllocationTier::SingleCcdPhysical,
@@ -630,11 +634,7 @@ impl ProcessController {
     }
 }
 
-fn format_lock_summary(
-    base: &WindowAverage,
-    winner: &WindowAverage,
-    note: Option<&str>,
-) -> String {
+fn format_lock_summary(base: &WindowAverage, winner: &WindowAverage, note: Option<&str>) -> String {
     let fps_part = match (base.fps, winner.fps, winner.one_pct_low_fps) {
         (Some(bf), Some(wf), Some(wlow)) => {
             format!(", {bf:.1} -> {wf:.1} FPS ({wlow:.1} 1% low)")
@@ -793,7 +793,7 @@ impl ShimEngine {
 
     fn tick(&mut self) -> Result<()> {
         self.tick_counter += 1;
-        if self.tick_counter % 40 == 0 {
+        if self.tick_counter.is_multiple_of(40) {
             self.cached_refresh_hz = query_display_refresh_hz();
         }
 
@@ -842,16 +842,16 @@ impl ShimEngine {
         // Build candidate PID set: all non-OS graphics-context processes + any currently managed PIDs.
         let mut candidate_pids: HashSet<u32> = self.managed.keys().copied().collect();
         for &pid in snap.graphics_vram_bytes.keys() {
-            if let Some(name) = proc_names.get(&pid) {
-                if !is_protected_os_process(pid, name) {
-                    candidate_pids.insert(pid);
-                }
+            if let Some(name) = proc_names.get(&pid)
+                && !is_protected_os_process(pid, name)
+            {
+                candidate_pids.insert(pid);
             }
         }
-        if let Some(f) = &fg {
-            if !is_protected_os_process(f.pid, &f.exe_name) {
-                candidate_pids.insert(f.pid);
-            }
+        if let Some(f) = &fg
+            && !is_protected_os_process(f.pid, &f.exe_name)
+        {
+            candidate_pids.insert(f.pid);
         }
 
         let cpu_threads = self.cpu.sample_processes(&candidate_pids);
@@ -893,19 +893,19 @@ impl ShimEngine {
             .collect();
 
         for pid in stale_pids {
-            if let Some(m) = self.managed.get_mut(&pid) {
-                if m.controller.current_tier() != AllocationTier::FullSystem {
-                    if matches!(
-                        apply_process_tier(pid, &self.topo, AllocationTier::FullSystem),
-                        AffinityOutcome::Applied | AffinityOutcome::AlreadySet
-                    ) {
-                        info!(
-                            "[Release] {} (PID {}) -> full_system ({}T)",
-                            m.exe_name, pid, self.topo.logical_thread_count
-                        );
-                    }
-                    m.controller = ProcessController::new();
+            if let Some(m) = self.managed.get_mut(&pid)
+                && m.controller.current_tier() != AllocationTier::FullSystem
+            {
+                if matches!(
+                    apply_process_tier(pid, &self.topo, AllocationTier::FullSystem),
+                    AffinityOutcome::Applied | AffinityOutcome::AlreadySet
+                ) {
+                    info!(
+                        "[Release] {} (PID {}) -> full_system ({}T)",
+                        m.exe_name, pid, self.topo.logical_thread_count
+                    );
                 }
+                m.controller = ProcessController::new();
             }
         }
 
@@ -956,12 +956,11 @@ impl ShimEngine {
                 && !frame.is_gpu_saturated()
                 && !frame.is_heavy_multi_ccd_compute()
                 && !frame.is_display_demand_satisfied()
+                && let Some(parking) = &mut self.parking
             {
-                if let Some(parking) = &mut self.parking {
-                    let pct = self.topo.primary_ccd_core_percentage();
-                    if parking.engage_primary_ccd_parking(pct).is_ok() {
-                        self.parked_for_pid = Some(target_pid);
-                    }
+                let pct = self.topo.primary_ccd_core_percentage();
+                if parking.engage_primary_ccd_parking(pct).is_ok() {
+                    self.parked_for_pid = Some(target_pid);
                 }
             }
             let parked_tier = if self.parked_for_pid == Some(target_pid) {
@@ -1002,12 +1001,12 @@ impl ShimEngine {
                             "[Dynamic] {} (PID {}) blocked {}; switching to focus-scoped OS Core Parking fallback",
                             entry.exe_name, target_pid, api_name
                         );
-                        if fg_pid == Some(target_pid) {
-                            if let Some(parking) = &mut self.parking {
-                                let pct = self.topo.primary_ccd_core_percentage();
-                                if parking.engage_primary_ccd_parking(pct).is_ok() {
-                                    self.parked_for_pid = Some(target_pid);
-                                }
+                        if fg_pid == Some(target_pid)
+                            && let Some(parking) = &mut self.parking
+                        {
+                            let pct = self.topo.primary_ccd_core_percentage();
+                            if parking.engage_primary_ccd_parking(pct).is_ok() {
+                                self.parked_for_pid = Some(target_pid);
                             }
                         }
                     }
@@ -1091,10 +1090,7 @@ impl ShimEngine {
         };
 
         let (visual, menu_status_line, tooltip) = if paused {
-            let status = format!(
-                "Paused ({}T Unrestricted)",
-                self.topo.logical_thread_count
-            );
+            let status = format!("Paused ({}T Unrestricted)", self.topo.logical_thread_count);
             let tip = format!("GameShim — {status}\n{gpu_line}");
             (TrayVisualState::Paused, status, tip)
         } else if let Some((exe, tier)) = active_app {
@@ -1105,11 +1101,12 @@ impl ShimEngine {
                         self.topo.thread_capacity_for(tier),
                         self.topo.thread_capacity_for(tier)
                     ),
-                    AllocationTier::SingleCcdSmt => format!(
-                        "CCD1 {}T SMT",
-                        self.topo.thread_capacity_for(tier)
-                    ),
-                    AllocationTier::FullSystem => format!("Full {}T", self.topo.logical_thread_count),
+                    AllocationTier::SingleCcdSmt => {
+                        format!("CCD1 {}T SMT", self.topo.thread_capacity_for(tier))
+                    }
+                    AllocationTier::FullSystem => {
+                        format!("Full {}T", self.topo.logical_thread_count)
+                    }
                 };
                 let status = format!("Active: {exe} ({tier_short})");
                 let tip = format!("GameShim — {tier_short}\nApp: {exe}\n{gpu_line}");
@@ -1273,7 +1270,10 @@ mod tests {
         }
         let msg = locked_msg.expect("Should emit ControlDecision::Locked with before/after gain");
         assert!(msg.contains("36% -> 98%"), "Unexpected summary: {msg}");
-        assert!(msg.contains("55.0 -> 152.0 FPS"), "Unexpected summary: {msg}");
+        assert!(
+            msg.contains("55.0 -> 152.0 FPS"),
+            "Unexpected summary: {msg}"
+        );
         assert_eq!(ctrl.current_tier(), AllocationTier::SingleCcdPhysical);
     }
 
@@ -1359,7 +1359,10 @@ mod tests {
                 triggered = true;
             }
         }
-        assert!(triggered, "Stuttery scene with 72 FPS 1% lows on 120Hz display should be optimized");
+        assert!(
+            triggered,
+            "Stuttery scene with 72 FPS 1% lows on 120Hz display should be optimized"
+        );
     }
 
     #[test]
@@ -1583,7 +1586,10 @@ mod tests {
                 triggered = true;
             }
         }
-        assert!(triggered, "17.6-thread DX11 game must remain eligible for single-CCD optimization");
+        assert!(
+            triggered,
+            "17.6-thread DX11 game must remain eligible for single-CCD optimization"
+        );
 
         // 3. Reject phantom UI FPS gains where GPU wattage collapses >15% & util drops >=12 pts (348W -> 250W, 76% -> 57%)
         let base_avg = WindowAverage {
@@ -1629,7 +1635,7 @@ mod tests {
             }
         }
         assert!(
-            probe_count >= 1 && probe_count <= 4,
+            (1..=4).contains(&probe_count),
             "Expected exponential backoff (<=4 probes in 3m cutscene), got {probe_count}"
         );
 
@@ -1654,7 +1660,10 @@ mod tests {
                 woke_and_probed = true;
             }
         }
-        assert!(woke_and_probed, "Cooldown must wake immediately when cutscene transitions to starved gameplay");
+        assert!(
+            woke_and_probed,
+            "Cooldown must wake immediately when cutscene transitions to starved gameplay"
+        );
     }
 
     #[test]

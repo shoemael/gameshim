@@ -43,7 +43,10 @@ fn main() {
             println!("cargo:warning=rc.exe exited with status {s}");
         }
         Err(e) => {
-            println!("cargo:warning=Failed to invoke rc.exe ({}): {e}", rc_exe.display());
+            println!(
+                "cargo:warning=Failed to invoke rc.exe ({}): {e}",
+                rc_exe.display()
+            );
         }
     }
 }

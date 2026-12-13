@@ -1,10 +1,10 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::{BTreeMap, HashMap};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
-use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
+use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows_sys::Win32::System::SystemInformation::{
-    CpuSetInformation, GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationAll,
-    RelationCache, RelationGroup, RelationProcessorCore, GROUP_AFFINITY,
+    CpuSetInformation, GROUP_AFFINITY, GetLogicalProcessorInformationEx,
+    GetSystemCpuSetInformation, RelationAll, RelationCache, RelationGroup, RelationProcessorCore,
     SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
@@ -85,7 +85,7 @@ impl CpuTopology {
         }
 
         // Allocate 8-byte aligned backing storage for variable-length EX records
-        let u64_len = ((ex_len as usize) + 7) / 8;
+        let u64_len = (ex_len as usize).div_ceil(8);
         let mut ex_storage = vec![0u64; u64_len];
         let ex_ptr = ex_storage.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
 
@@ -195,7 +195,8 @@ impl CpuTopology {
             }
         }
 
-        let group_thread_masks: Vec<(u16, u64)> = group_all_masks.iter().map(|(&g, &m)| (g, m)).collect();
+        let group_thread_masks: Vec<(u16, u64)> =
+            group_all_masks.iter().map(|(&g, &m)| (g, m)).collect();
         let processor_group_count = (group_thread_masks.len() as u16).max(1);
         let physical_core_count = raw.cores.len() as u32;
         let logical_thread_count: u32 = group_thread_masks
@@ -234,7 +235,11 @@ impl CpuTopology {
                     all_threads_mask: l3_mask,
                     physical_only_mask: phys_mask,
                     all_cpu_set_ids: collect_cpu_sets_for_mask(grp, l3_mask, &raw.cpu_set_ids),
-                    physical_cpu_set_ids: collect_cpu_sets_for_mask(grp, phys_mask, &raw.cpu_set_ids),
+                    physical_cpu_set_ids: collect_cpu_sets_for_mask(
+                        grp,
+                        phys_mask,
+                        &raw.cpu_set_ids,
+                    ),
                     core_count: phys_mask.count_ones(),
                     thread_count: l3_mask.count_ones(),
                 });
@@ -350,7 +355,8 @@ impl CpuTopology {
             .primary_ccd()
             .map(|c| c.core_count)
             .unwrap_or(self.physical_core_count);
-        ((primary_cores * 100 + self.physical_core_count - 1) / self.physical_core_count)
+        (primary_cores * 100)
+            .div_ceil(self.physical_core_count)
             .clamp(5, 100)
     }
 }
@@ -371,7 +377,7 @@ fn query_system_cpu_set_map() -> HashMap<(u16, u8), u32> {
         return map;
     }
 
-    let u64_len = ((req_len as usize) + 7) / 8;
+    let u64_len = (req_len as usize).div_ceil(8);
     let mut storage = vec![0u64; u64_len];
     let buf_ptr = storage.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION;
 
@@ -409,10 +415,10 @@ fn collect_cpu_sets_for_mask(
 ) -> Vec<u32> {
     let mut ids = Vec::with_capacity(mask.count_ones() as usize);
     for bit in 0..64u8 {
-        if (mask & (1u64 << bit)) != 0 {
-            if let Some(&id) = cpu_set_ids.get(&(group, bit)) {
-                ids.push(id);
-            }
+        if (mask & (1u64 << bit)) != 0
+            && let Some(&id) = cpu_set_ids.get(&(group, bit))
+        {
+            ids.push(id);
         }
     }
     ids
@@ -422,7 +428,8 @@ fn collect_cpu_sets_for_mask(
 pub fn query_display_refresh_hz() -> Option<u32> {
     let mut devmode: DEVMODEW = unsafe { core::mem::zeroed() };
     devmode.dmSize = core::mem::size_of::<DEVMODEW>() as u16;
-    let ok = unsafe { EnumDisplaySettingsW(core::ptr::null(), ENUM_CURRENT_SETTINGS, &mut devmode) };
+    let ok =
+        unsafe { EnumDisplaySettingsW(core::ptr::null(), ENUM_CURRENT_SETTINGS, &mut devmode) };
     if ok != 0 && devmode.dmDisplayFrequency > 1 {
         Some(devmode.dmDisplayFrequency)
     } else {
@@ -539,9 +546,11 @@ mod tests {
             tr_128t.cpu_set_ids_for(AllocationTier::SingleCcdSmt).len(),
             16
         );
-        assert!(tr_128t
-            .cpu_set_ids_for(AllocationTier::FullSystem)
-            .is_empty());
+        assert!(
+            tr_128t
+                .cpu_set_ids_for(AllocationTier::FullSystem)
+                .is_empty()
+        );
         assert_eq!(tr_128t.primary_ccd_core_percentage(), 13); // ceil(8 * 100 / 64) = 13%
 
         // 96C/192T Threadripper PRO 7995WX / 9995WX: 3 Processor Groups x 4 CCDs x 8C/16T
@@ -572,10 +581,10 @@ mod tests {
 
         // Asymmetric X3D where CCD2 carries 96 MB 3D V-Cache and CCD1 carries 32 MB
         let x3d = build_synthetic_chip(1, 2, 8, Some(&[32_768, 98_304]));
-        assert_eq!(x3d.primary_ccd_index, 1, "Must prefer larger 3D V-Cache CCD");
         assert_eq!(
-            x3d.mask_for(AllocationTier::SingleCcdPhysical),
-            0x5555_0000
+            x3d.primary_ccd_index, 1,
+            "Must prefer larger 3D V-Cache CCD"
         );
+        assert_eq!(x3d.mask_for(AllocationTier::SingleCcdPhysical), 0x5555_0000);
     }
 }

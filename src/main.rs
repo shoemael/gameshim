@@ -1,8 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod about;
-mod engine;
 mod enforcer;
+mod engine;
 mod present;
 mod startup;
 mod telemetry;
@@ -10,8 +10,8 @@ mod topology;
 mod tray;
 
 use crate::enforcer::{
-    foreground_process, is_protected_os_process, list_processes, restore_all_process_tiers,
-    CoreParkingController,
+    CoreParkingController, foreground_process, is_protected_os_process, list_processes,
+    restore_all_process_tiers,
 };
 use crate::engine::ShimEngine;
 use crate::present::PresentTracker;
@@ -20,7 +20,7 @@ use crate::startup::{
     uninstall_standalone_installation,
 };
 use crate::telemetry::{CpuTracker, GpuTelemetry};
-use crate::topology::{query_display_refresh_hz, AllocationTier, CpuTopology};
+use crate::topology::{AllocationTier, CpuTopology, query_display_refresh_hz};
 use crate::tray::{
     is_elevated, relaunch_self_elevated, relaunch_self_elevated_with_args, run_tray_daemon,
 };
@@ -36,9 +36,9 @@ use std::time::Duration;
 use tracing_subscriber::fmt::MakeWriter;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
-    AllocConsole, AttachConsole, GetConsoleMode, GetStdHandle, SetConsoleMode,
-    ATTACH_PARENT_PROCESS, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, ENABLE_EXTENDED_FLAGS,
+    ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
 };
 
 #[derive(Parser, Debug)]
@@ -115,10 +115,10 @@ struct DualWriterGuard {
 
 impl Write for DualWriterGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(f_arc) = &self.log_file {
-            if let Ok(mut f) = f_arc.lock() {
-                let _ = f.write_all(buf);
-            }
+        if let Some(f_arc) = &self.log_file
+            && let Ok(mut f) = f_arc.lock()
+        {
+            let _ = f.write_all(buf);
         }
         if self.echo_stdout {
             let _ = std::io::stdout().write_all(buf);
@@ -127,10 +127,10 @@ impl Write for DualWriterGuard {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(f_arc) = &self.log_file {
-            if let Ok(mut f) = f_arc.lock() {
-                let _ = f.flush();
-            }
+        if let Some(f_arc) = &self.log_file
+            && let Ok(mut f) = f_arc.lock()
+        {
+            let _ = f.flush();
         }
         if self.echo_stdout {
             let _ = std::io::stdout().flush();
@@ -150,11 +150,11 @@ impl<'a> MakeWriter<'a> for DualWriterFactory {
 }
 
 fn open_rolling_log(path: &Path) -> Option<Arc<Mutex<File>>> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > 1_048_576 {
-            let backup = path.with_extension("old.log");
-            let _ = std::fs::rename(path, backup);
-        }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 1_048_576
+    {
+        let backup = path.with_extension("old.log");
+        let _ = std::fs::rename(path, backup);
     }
     OpenOptions::new()
         .create(true)
@@ -202,12 +202,14 @@ fn main() -> Result<()> {
     let is_uninstall = matches!(cmd, Commands::Uninstall { .. });
     if is_uninstall {
         let _ = std::env::set_current_dir(std::env::temp_dir());
-    } else if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.to_string_lossy().to_ascii_lowercase().contains("\\program files") {
-                let _ = std::env::set_current_dir(std::env::temp_dir());
-            }
-        }
+    } else if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("\\program files")
+    {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
     }
 
     // Auto-elevate in standalone Tray mode if not yet running as Administrator.
@@ -220,17 +222,21 @@ fn main() -> Result<()> {
     {
         return relaunch_self_elevated();
     }
-    if let Commands::Uninstall { quiet, ref install_dir } = cmd {
-        if !cli.elevated && !is_elevated() {
-            let mut args = String::from("--elevated uninstall");
-            if quiet {
-                args.push_str(" --quiet");
-            }
-            if let Some(dir) = install_dir {
-                args.push_str(&format!(" --install-dir \"{}\"", dir.display()));
-            }
-            return relaunch_self_elevated_with_args(&args);
+    if let Commands::Uninstall {
+        quiet,
+        ref install_dir,
+    } = cmd
+        && !cli.elevated
+        && !is_elevated()
+    {
+        let mut args = String::from("--elevated uninstall");
+        if quiet {
+            args.push_str(" --quiet");
         }
+        if let Some(dir) = install_dir {
+            args.push_str(&format!(" --install-dir \"{}\"", dir.display()));
+        }
+        return relaunch_self_elevated_with_args(&args);
     }
 
     let log_path = resolve_log_file_path();
@@ -459,7 +465,7 @@ fn cmd_status(topo: &CpuTopology) -> Result<()> {
                     Some((pid, name.clone(), vram / (1024 * 1024), threads, sm, pst))
                 })
                 .collect();
-            active_gfx.sort_by(|a, b| b.2.cmp(&a.2));
+            active_gfx.sort_by_key(|entry| core::cmp::Reverse(entry.2));
 
             println!("Graphics Contexts ({} user app(s)):", active_gfx.len());
             for (pid, name, vram_mb, threads, sm, pst) in active_gfx.into_iter().take(8) {

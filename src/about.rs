@@ -1,45 +1,44 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use tracing::warn;
-use windows_sys::Win32::Foundation::{
-    COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUNDSMALL,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W,
-    GetMonitorInfoW, IntersectClipRect, InvalidateRect, LineTo, MonitorFromPoint, MoveToEx,
-    SelectClipRgn, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
+    GetTextExtentPoint32W, HDC, HFONT, IntersectClipRect, InvalidateRect, LineTo,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipAddPathArcI, GdipClosePathFigure, GdipCreateBitmapFromStream, GdipCreateFromHDC,
-    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath,
-    GdipFillPath, GdipFillRectangleI, GdipSetInterpolationMode, GdipSetPixelOffsetMode,
-    GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, FillModeAlternate, GpBitmap,
+    FillModeAlternate, GdipAddPathArcI, GdipClosePathFigure, GdipCreateBitmapFromStream,
+    GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush,
+    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI,
+    GdipDrawPath, GdipFillPath, GdipFillRectangleI, GdipSetInterpolationMode,
+    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     GpBrush, GpGraphics, GpImage, GpPath, GpPen, InterpolationModeHighQualityBicubic,
     PixelOffsetModeHalf, SmoothingModeAntiAlias, UnitPixel,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE,
+    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE,
     VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadImageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HCURSOR, HICON, HTCAPTION, IDC_ARROW, IDC_HAND, IMAGE_ICON, MSG, SM_CXICON,
-    SM_CYICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HCURSOR, HICON, HTCAPTION, IDC_ARROW, IDC_HAND, IMAGE_ICON, LoadCursorW,
+    LoadImageW, MSG, PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CYICON, SW_RESTORE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_POPUP,
@@ -67,18 +66,18 @@ const OPEN_SOURCE_NOTICES_TEXT: &str = concat!(
     "GameShim\r\n",
     "Copyright (C) 2026 Digital Graffiti LLC. All rights reserved.\r\n",
     "https://digitalgraffiti.org/  |  https://github.com/shoemael/gameshim\r\n\r\n",
-    "GameShim is crafted in memory-safe Rust and incorporates the following open-source crates:\r\n\r\n",
+    "GameShim is built in Rust and incorporates the following open-source crates:\r\n\r\n",
     "• anyhow 1.0 — MIT OR Apache-2.0\r\n",
     "  Copyright (c) David Tolnay (https://github.com/dtolnay/anyhow)\r\n\r\n",
     "• clap 4.6 — MIT OR Apache-2.0\r\n",
     "  Copyright (c) Kevin K. & clap Contributors (https://github.com/clap-rs/clap)\r\n\r\n",
     "• ctrlc 3.5 — MIT OR Apache-2.0\r\n",
     "  Copyright (c) Antti Keränen (https://github.com/Detegr/rust-ctrlc)\r\n\r\n",
-    "• nvml-wrapper 0.10 — MIT OR Apache-2.0\r\n",
+    "• nvml-wrapper 0.13 — MIT OR Apache-2.0\r\n",
     "  Copyright (c) Cldfire (https://github.com/Cldfire/nvml-wrapper)\r\n\r\n",
     "• tracing 0.1 & tracing-subscriber 0.3 — MIT\r\n",
     "  Copyright (c) Tokio Contributors (https://github.com/tokio-rs/tracing)\r\n\r\n",
-    "• windows-sys 0.59 — MIT OR Apache-2.0\r\n",
+    "• windows-sys 0.61 — MIT OR Apache-2.0\r\n",
     "  Copyright (c) Microsoft Corporation (https://github.com/microsoft/windows-rs)\r\n\r\n",
     "MIT License Permission Notice:\r\n",
     "Permission is hereby granted, free of charge, to any person obtaining a copy of ",
@@ -155,23 +154,28 @@ fn ensure_gdiplus() {
 
 unsafe fn release_istream(stream: *mut core::ffi::c_void) {
     if !stream.is_null() {
-        let vtbl = *(stream as *const *const usize);
+        let vtbl = unsafe { *(stream as *const *const usize) };
         if !vtbl.is_null() {
-            let release_fn: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
-                core::mem::transmute(*vtbl.add(2));
-            release_fn(stream);
+            unsafe {
+                let release_fn: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                    core::mem::transmute(*vtbl.add(2));
+                release_fn(stream);
+            }
         }
     }
 }
 
-unsafe fn decode_bitmap_from_bytes(bytes: &[u8]) -> *mut GpBitmap {
-    let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+fn decode_bitmap_from_bytes(bytes: &[u8]) -> *mut GpBitmap {
+    let stream = unsafe { SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32) };
     if stream.is_null() {
         return core::ptr::null_mut();
     }
     let mut bmp: *mut GpBitmap = core::ptr::null_mut();
-    let status = GdipCreateBitmapFromStream(stream, &mut bmp);
-    release_istream(stream);
+    let status = unsafe {
+        let s = GdipCreateBitmapFromStream(stream, &mut bmp);
+        release_istream(stream);
+        s
+    };
     if status == 0 {
         bmp
     } else {
@@ -226,7 +230,7 @@ fn create_about_window(standalone_loop: bool) -> Option<HWND> {
     REGISTER_CLASS_ONCE.call_once(|| unsafe {
         let icon_big = LoadImageW(
             hinst,
-            RES_ICON_MAIN as usize as *const u16,
+            core::ptr::without_provenance::<u16>(RES_ICON_MAIN as usize),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON).max(32),
             GetSystemMetrics(SM_CYICON).max(32),
@@ -285,9 +289,9 @@ fn create_about_window(standalone_loop: bool) -> Option<HWND> {
         scroll_y: 0,
         max_scroll_y: 0,
         dpi: 96,
-        bg_bitmap: unsafe { decode_bitmap_from_bytes(ABOUT_BG_JPG) },
-        logo_bitmap: unsafe { decode_bitmap_from_bytes(GAMESHIM_LOGO_PNG) },
-        dg_bitmap: unsafe { decode_bitmap_from_bytes(DG_BADGE_PNG) },
+        bg_bitmap: decode_bitmap_from_bytes(ABOUT_BG_JPG),
+        logo_bitmap: decode_bitmap_from_bytes(GAMESHIM_LOGO_PNG),
+        dg_bitmap: decode_bitmap_from_bytes(DG_BADGE_PNG),
         rect_dev_link: empty_rect(),
         rect_notices_btn: empty_rect(),
         rect_back_btn: empty_rect(),
@@ -371,9 +375,9 @@ unsafe extern "system" fn about_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AboutWindowState;
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AboutWindowState };
     if !state_ptr.is_null() {
-        let st = &mut *state_ptr;
+        let st = unsafe { &mut *state_ptr };
 
         match msg {
             WM_ERASEBKGND => return 1,
@@ -382,36 +386,40 @@ unsafe extern "system" fn about_wnd_proc(
                 st.view = ViewMode::About;
                 st.scroll_y = 0;
                 st.hover = HoverTarget::None;
-                InvalidateRect(hwnd, core::ptr::null(), 0);
+                unsafe {
+                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                }
                 return 0;
             }
 
             WM_DPICHANGED => {
                 let new_dpi = ((wparam as u32) & 0xFFFF).max(96);
                 st.dpi = new_dpi;
-                if lparam != 0 {
-                    let suggested = &*(lparam as *const RECT);
-                    SetWindowPos(
-                        hwnd,
-                        core::ptr::null_mut(),
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                } else {
-                    SetWindowPos(
-                        hwnd,
-                        core::ptr::null_mut(),
-                        0,
-                        0,
-                        scale_px(BASE_WIDTH, new_dpi),
-                        scale_px(BASE_HEIGHT, new_dpi),
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                unsafe {
+                    if lparam != 0 {
+                        let suggested = &*(lparam as *const RECT);
+                        SetWindowPos(
+                            hwnd,
+                            core::ptr::null_mut(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    } else {
+                        SetWindowPos(
+                            hwnd,
+                            core::ptr::null_mut(),
+                            0,
+                            0,
+                            scale_px(BASE_WIDTH, new_dpi),
+                            scale_px(BASE_HEIGHT, new_dpi),
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    InvalidateRect(hwnd, core::ptr::null(), 0);
                 }
-                InvalidateRect(hwnd, core::ptr::null(), 0);
                 return 0;
             }
 
@@ -421,8 +429,10 @@ unsafe extern "system" fn about_wnd_proc(
                 } else {
                     IDC_ARROW
                 };
-                let cur: HCURSOR = LoadCursorW(core::ptr::null_mut(), cursor_id);
-                SetCursor(cur);
+                unsafe {
+                    let cur: HCURSOR = LoadCursorW(core::ptr::null_mut(), cursor_id);
+                    SetCursor(cur);
+                }
                 return 1;
             }
 
@@ -434,7 +444,7 @@ unsafe extern "system" fn about_wnd_proc(
                         hwndTrack: hwnd,
                         dwHoverTime: 0,
                     };
-                    if TrackMouseEvent(&mut tme) != 0 {
+                    if unsafe { TrackMouseEvent(&mut tme) } != 0 {
                         st.tracking_mouse = true;
                     }
                 }
@@ -447,8 +457,10 @@ unsafe extern "system" fn about_wnd_proc(
                     } else {
                         IDC_ARROW
                     };
-                    SetCursor(LoadCursorW(core::ptr::null_mut(), cursor_id));
-                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                    unsafe {
+                        SetCursor(LoadCursorW(core::ptr::null_mut(), cursor_id));
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
@@ -457,7 +469,9 @@ unsafe extern "system" fn about_wnd_proc(
                 st.tracking_mouse = false;
                 if st.hover != HoverTarget::None {
                     st.hover = HoverTarget::None;
-                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                    unsafe {
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
@@ -470,8 +484,10 @@ unsafe extern "system" fn about_wnd_proc(
                 } else {
                     // Allow dragging the frameless card smoothly from any non-interactive area
                     st.pressed = HoverTarget::None;
-                    ReleaseCapture();
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    unsafe {
+                        ReleaseCapture();
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    }
                 }
                 return 0;
             }
@@ -494,17 +510,21 @@ unsafe extern "system" fn about_wnd_proc(
                         st.view = ViewMode::Notices;
                         st.scroll_y = 0;
                         st.hover = HoverTarget::None;
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
                     HoverTarget::BackButton => {
                         st.view = ViewMode::About;
                         st.scroll_y = 0;
                         st.hover = HoverTarget::None;
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
-                    HoverTarget::CloseButton => {
+                    HoverTarget::CloseButton => unsafe {
                         DestroyWindow(hwnd);
-                    }
+                    },
                     HoverTarget::None => {}
                 }
                 return 0;
@@ -517,7 +537,9 @@ unsafe extern "system" fn about_wnd_proc(
                     let next = (st.scroll_y - (delta * step) / 120).clamp(0, st.max_scroll_y);
                     if next != st.scroll_y {
                         st.scroll_y = next;
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
                 }
                 return 0;
@@ -531,15 +553,21 @@ unsafe extern "system" fn about_wnd_proc(
                             st.view = ViewMode::About;
                             st.scroll_y = 0;
                             st.hover = HoverTarget::None;
-                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
                         } else {
-                            DestroyWindow(hwnd);
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
                         }
                         return 0;
                     }
                     VK_RETURN => {
                         if st.view == ViewMode::About {
-                            DestroyWindow(hwnd);
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
                             return 0;
                         }
                     }
@@ -572,34 +600,39 @@ unsafe extern "system" fn about_wnd_proc(
             }
 
             WM_PAINT => {
-                let mut ps: PAINTSTRUCT = core::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut ps: PAINTSTRUCT = unsafe { core::mem::zeroed() };
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.is_null() {
                     let mut client = empty_rect();
-                    GetClientRect(hwnd, &mut client);
+                    unsafe {
+                        GetClientRect(hwnd, &mut client);
+                    }
                     paint_double_buffered(hdc, &client, st);
                 }
-                EndPaint(hwnd, &ps);
+                unsafe {
+                    EndPaint(hwnd, &ps);
+                }
                 return 0;
             }
 
             WM_CLOSE => {
-                DestroyWindow(hwnd);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 return 0;
             }
 
             WM_DESTROY => {
                 let standalone = st.standalone_loop;
-                ACTIVE_ABOUT_HWND.compare_exchange(
-                    hwnd as isize,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ).ok();
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(state_ptr));
-                if standalone {
-                    PostQuitMessage(0);
+                ACTIVE_ABOUT_HWND
+                    .compare_exchange(hwnd as isize, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .ok();
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(state_ptr));
+                    if standalone {
+                        PostQuitMessage(0);
+                    }
                 }
                 return 0;
             }
@@ -608,38 +641,44 @@ unsafe extern "system" fn about_wnd_proc(
         }
     }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe fn scroll_notices_by(hwnd: HWND, st: &mut AboutWindowState, delta: i32) {
+fn scroll_notices_by(hwnd: HWND, st: &mut AboutWindowState, delta: i32) {
     if st.max_scroll_y <= 0 {
         return;
     }
     let next = (st.scroll_y + delta).clamp(0, st.max_scroll_y);
     if next != st.scroll_y {
         st.scroll_y = next;
-        InvalidateRect(hwnd, core::ptr::null(), 0);
+        unsafe {
+            InvalidateRect(hwnd, core::ptr::null(), 0);
+        }
     }
 }
 
-unsafe fn paint_double_buffered(hdc: HDC, client: &RECT, st: &mut AboutWindowState) {
+fn paint_double_buffered(hdc: HDC, client: &RECT, st: &mut AboutWindowState) {
     let w = (client.right - client.left).max(1);
     let h = (client.bottom - client.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+    let (mem_dc, mem_bmp, old_bmp) = unsafe {
+        let dc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old = SelectObject(dc, bmp as _);
+        (dc, bmp, old)
+    };
 
     render_frame(mem_dc, w, h, st);
 
-    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp as _);
-    DeleteDC(mem_dc);
+    unsafe {
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp as _);
+        DeleteDC(mem_dc);
+    }
 }
 
-unsafe fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
+fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
     let dpi = st.dpi;
     let border = scale_px(6, dpi).max(4);
 
@@ -650,9 +689,11 @@ unsafe fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
         right: w,
         bottom: h,
     };
-    let frame_brush = CreateSolidBrush(rgb(26, 27, 30));
-    FillRect(hdc, &full, frame_brush);
-    DeleteObject(frame_brush as _);
+    unsafe {
+        let frame_brush = CreateSolidBrush(rgb(26, 27, 30));
+        FillRect(hdc, &full, frame_brush);
+        DeleteObject(frame_brush as _);
+    }
 
     let inner_x = border;
     let inner_y = border;
@@ -661,23 +702,32 @@ unsafe fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
 
     // 2. Open GDI+ graphics on mem_dc for anti-aliased images & translucent UI shapes
     let mut gfx: *mut GpGraphics = core::ptr::null_mut();
-    if GdipCreateFromHDC(hdc, &mut gfx) == 0 && !gfx.is_null() {
-        GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
-        GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
-        GdipSetPixelOffsetMode(gfx, PixelOffsetModeHalf);
+    if unsafe { GdipCreateFromHDC(hdc, &mut gfx) } == 0 && !gfx.is_null() {
+        unsafe {
+            GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(gfx, PixelOffsetModeHalf);
 
-        // Draw weathered Digital Graffiti brick backdrop inside frame
-        if !st.bg_bitmap.is_null() {
-            GdipDrawImageRectI(
-                gfx,
-                st.bg_bitmap as *mut GpImage,
-                inner_x,
-                inner_y,
-                inner_w,
-                inner_h,
-            );
-        } else {
-            fill_solid_rect(gfx, inner_x, inner_y, inner_w, inner_h, argb(255, 42, 34, 32));
+            // Draw weathered Digital Graffiti brick backdrop inside frame
+            if !st.bg_bitmap.is_null() {
+                GdipDrawImageRectI(
+                    gfx,
+                    st.bg_bitmap as *mut GpImage,
+                    inner_x,
+                    inner_y,
+                    inner_w,
+                    inner_h,
+                );
+            } else {
+                fill_solid_rect(
+                    gfx,
+                    inner_x,
+                    inner_y,
+                    inner_w,
+                    inner_h,
+                    argb(255, 42, 34, 32),
+                );
+            }
         }
 
         match st.view {
@@ -685,7 +735,9 @@ unsafe fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
             ViewMode::Notices => render_notices_gdiplus(gfx, w, h, border, st),
         }
 
-        GdipDeleteGraphics(gfx);
+        unsafe {
+            GdipDeleteGraphics(gfx);
+        }
     }
 
     // 3. Draw crisp 1px outer & inner frame borders
@@ -700,14 +752,16 @@ unsafe fn render_frame(hdc: HDC, w: i32, h: i32, st: &mut AboutWindowState) {
     );
 
     // 4. Render ClearType typography (and scrollable license body if in Notices mode)
-    SetBkMode(hdc, TRANSPARENT as i32);
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT as i32);
+    }
     match st.view {
         ViewMode::About => render_about_text_and_layout(hdc, w, h, st),
         ViewMode::Notices => render_notices_text_and_scrollbar(hdc, w, h, border, st),
     }
 }
 
-unsafe fn render_about_gdiplus(gfx: *mut GpGraphics, w: i32, _h: i32, st: &mut AboutWindowState) {
+fn render_about_gdiplus(gfx: *mut GpGraphics, w: i32, _h: i32, st: &mut AboutWindowState) {
     let dpi = st.dpi;
 
     // Reset Notices-only button rect
@@ -728,14 +782,16 @@ unsafe fn render_about_gdiplus(gfx: *mut GpGraphics, w: i32, _h: i32, st: &mut A
         argb(120, 0, 0, 0),
     );
     if !st.logo_bitmap.is_null() {
-        GdipDrawImageRectI(
-            gfx,
-            st.logo_bitmap as *mut GpImage,
-            logo_x,
-            logo_y,
-            logo_size,
-            logo_size,
-        );
+        unsafe {
+            GdipDrawImageRectI(
+                gfx,
+                st.logo_bitmap as *mut GpImage,
+                logo_x,
+                logo_y,
+                logo_size,
+                logo_size,
+            );
+        }
     }
 
     // Compute button rectangles (matching SpyVault's centered stacked buttons)
@@ -774,13 +830,13 @@ unsafe fn render_about_gdiplus(gfx: *mut GpGraphics, w: i32, _h: i32, st: &mut A
     );
 }
 
-unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut AboutWindowState) {
+fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut AboutWindowState) {
     let dpi = st.dpi;
     let pad_x = scale_px(20, dpi);
 
     // 1. App Title: "GameShim"
     let font_title = create_ui_font(scale_px(27, dpi), FW_BOLD as i32, false);
-    let old_font = SelectObject(hdc, font_title as _);
+    let old_font = unsafe { SelectObject(hdc, font_title as _) };
     let mut title_rc = RECT {
         left: pad_x,
         top: scale_px(115, dpi),
@@ -791,7 +847,9 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
 
     // 2. Version line: "Version X.Y.Z"
     let font_ver = create_ui_font(scale_px(14, dpi), FW_SEMIBOLD as i32, false);
-    SelectObject(hdc, font_ver as _);
+    unsafe {
+        SelectObject(hdc, font_ver as _);
+    }
     let ver_text = format!("Version {}", env!("CARGO_PKG_VERSION"));
     let mut ver_rc = RECT {
         left: pad_x,
@@ -803,7 +861,9 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
 
     // 3. Concise one-line tagline
     let font_desc = create_ui_font(scale_px(14, dpi), FW_SEMIBOLD as i32, false);
-    SelectObject(hdc, font_desc as _);
+    unsafe {
+        SelectObject(hdc, font_desc as _);
+    }
     let mut desc_rc = RECT {
         left: pad_x,
         top: scale_px(181, dpi),
@@ -820,12 +880,16 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
     // 4. Clickable "[Dg] Developed by Digital Graffiti LLC" row
     let dev_hovered = st.hover == HoverTarget::DevLink;
     let font_dev = create_ui_font(scale_px(14, dpi), FW_SEMIBOLD as i32, dev_hovered);
-    SelectObject(hdc, font_dev as _);
+    unsafe {
+        SelectObject(hdc, font_dev as _);
+    }
 
     let dev_label = "Developed by Digital Graffiti LLC";
     let dev_wide: Vec<u16> = dev_label.encode_utf16().collect();
     let mut text_sz = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(hdc, dev_wide.as_ptr(), dev_wide.len() as i32, &mut text_sz);
+    unsafe {
+        GetTextExtentPoint32W(hdc, dev_wide.as_ptr(), dev_wide.len() as i32, &mut text_sz);
+    }
 
     let badge_sz = scale_px(20, dpi);
     let gap = scale_px(8, dpi);
@@ -843,9 +907,11 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
 
     // Draw transparent Dg icon + optional subtle hover pill via GDI+
     let mut gfx: *mut GpGraphics = core::ptr::null_mut();
-    if GdipCreateFromHDC(hdc, &mut gfx) == 0 && !gfx.is_null() {
-        GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
-        GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+    if unsafe { GdipCreateFromHDC(hdc, &mut gfx) } == 0 && !gfx.is_null() {
+        unsafe {
+            GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+        }
         if dev_hovered {
             fill_rounded_rect(
                 gfx,
@@ -859,16 +925,20 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
         }
         if !st.dg_bitmap.is_null() {
             let icon_y = row_y + (row_h - badge_sz) / 2;
-            GdipDrawImageRectI(
-                gfx,
-                st.dg_bitmap as *mut GpImage,
-                row_x,
-                icon_y,
-                badge_sz,
-                badge_sz,
-            );
+            unsafe {
+                GdipDrawImageRectI(
+                    gfx,
+                    st.dg_bitmap as *mut GpImage,
+                    row_x,
+                    icon_y,
+                    badge_sz,
+                    badge_sz,
+                );
+            }
         }
-        GdipDeleteGraphics(gfx);
+        unsafe {
+            GdipDeleteGraphics(gfx);
+        }
     }
 
     let mut dev_text_rc = RECT {
@@ -886,38 +956,40 @@ unsafe fn render_about_text_and_layout(hdc: HDC, w: i32, _h: i32, st: &mut About
 
     // 5. Button captions ("Open-Source Notices" and "Close")
     let font_btn = create_ui_font(scale_px(13, dpi), FW_SEMIBOLD as i32, false);
-    SelectObject(hdc, font_btn as _);
-    SetTextColor(hdc, rgb(255, 255, 255));
-
     let mut notices_rc = st.rect_notices_btn;
     let notices_w_str = to_wide("Open-Source Notices");
-    DrawTextW(
-        hdc,
-        notices_w_str.as_ptr(),
-        -1,
-        &mut notices_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-
     let mut close_rc = st.rect_close_btn;
     let close_w_str = to_wide("Close");
-    DrawTextW(
-        hdc,
-        close_w_str.as_ptr(),
-        -1,
-        &mut close_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 
-    SelectObject(hdc, old_font);
-    DeleteObject(font_title as _);
-    DeleteObject(font_ver as _);
-    DeleteObject(font_desc as _);
-    DeleteObject(font_dev as _);
-    DeleteObject(font_btn as _);
+    unsafe {
+        SelectObject(hdc, font_btn as _);
+        SetTextColor(hdc, rgb(255, 255, 255));
+
+        DrawTextW(
+            hdc,
+            notices_w_str.as_ptr(),
+            -1,
+            &mut notices_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        DrawTextW(
+            hdc,
+            close_w_str.as_ptr(),
+            -1,
+            &mut close_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        SelectObject(hdc, old_font);
+        DeleteObject(font_title as _);
+        DeleteObject(font_ver as _);
+        DeleteObject(font_desc as _);
+        DeleteObject(font_dev as _);
+        DeleteObject(font_btn as _);
+    }
 }
 
-unsafe fn render_notices_gdiplus(
+fn render_notices_gdiplus(
     gfx: *mut GpGraphics,
     w: i32,
     h: i32,
@@ -1008,7 +1080,7 @@ unsafe fn render_notices_gdiplus(
     );
 }
 
-unsafe fn render_notices_text_and_scrollbar(
+fn render_notices_text_and_scrollbar(
     hdc: HDC,
     w: i32,
     h: i32,
@@ -1019,8 +1091,6 @@ unsafe fn render_notices_text_and_scrollbar(
 
     // Header title
     let font_hdr = create_ui_font(scale_px(16, dpi), FW_SEMIBOLD as i32, false);
-    let old_font = SelectObject(hdc, font_hdr as _);
-    SetTextColor(hdc, rgb(246, 248, 252));
     let mut hdr_rc = RECT {
         left: border + scale_px(16, dpi),
         top: scale_px(20, dpi),
@@ -1028,13 +1098,18 @@ unsafe fn render_notices_text_and_scrollbar(
         bottom: scale_px(46, dpi),
     };
     let hdr_str = to_wide("Open-Source Notices");
-    DrawTextW(
-        hdc,
-        hdr_str.as_ptr(),
-        -1,
-        &mut hdr_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    let old_font = unsafe {
+        let old = SelectObject(hdc, font_hdr as _);
+        SetTextColor(hdc, rgb(246, 248, 252));
+        DrawTextW(
+            hdc,
+            hdr_str.as_ptr(),
+            -1,
+            &mut hdr_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        old
+    };
 
     // Scrollable viewport for license attributions
     let vp_left = border + scale_px(20, dpi);
@@ -1044,8 +1119,6 @@ unsafe fn render_notices_text_and_scrollbar(
     let vp_h = (vp_bottom - vp_top).max(1);
 
     let font_body = create_ui_font(scale_px(12, dpi), FW_NORMAL as i32, false);
-    SelectObject(hdc, font_body as _);
-
     let body_wide = to_wide(OPEN_SOURCE_NOTICES_TEXT);
     let mut calc_rc = RECT {
         left: vp_left,
@@ -1053,40 +1126,47 @@ unsafe fn render_notices_text_and_scrollbar(
         right: vp_right,
         bottom: 0,
     };
-    DrawTextW(
-        hdc,
-        body_wide.as_ptr(),
-        -1,
-        &mut calc_rc,
-        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-    );
+    unsafe {
+        SelectObject(hdc, font_body as _);
+        DrawTextW(
+            hdc,
+            body_wide.as_ptr(),
+            -1,
+            &mut calc_rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    }
     let content_h = calc_rc.bottom - calc_rc.top;
     st.max_scroll_y = (content_h - vp_h).max(0);
     st.scroll_y = st.scroll_y.clamp(0, st.max_scroll_y);
 
     // Clip to viewport and draw scrolled license text
-    IntersectClipRect(hdc, vp_left, vp_top, vp_right, vp_bottom);
-    SetTextColor(hdc, rgb(222, 227, 236));
     let mut draw_rc = RECT {
         left: vp_left,
         top: vp_top - st.scroll_y,
         right: vp_right,
         bottom: vp_top - st.scroll_y + content_h + scale_px(8, dpi),
     };
-    DrawTextW(
-        hdc,
-        body_wide.as_ptr(),
-        -1,
-        &mut draw_rc,
-        DT_WORDBREAK | DT_NOPREFIX,
-    );
-    SelectClipRgn(hdc, core::ptr::null_mut());
+    unsafe {
+        IntersectClipRect(hdc, vp_left, vp_top, vp_right, vp_bottom);
+        SetTextColor(hdc, rgb(222, 227, 236));
+        DrawTextW(
+            hdc,
+            body_wide.as_ptr(),
+            -1,
+            &mut draw_rc,
+            DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectClipRgn(hdc, core::ptr::null_mut());
+    }
 
     // Scrollbar indicator
     if st.max_scroll_y > 0 {
         let mut gfx: *mut GpGraphics = core::ptr::null_mut();
-        if GdipCreateFromHDC(hdc, &mut gfx) == 0 && !gfx.is_null() {
-            GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
+        if unsafe { GdipCreateFromHDC(hdc, &mut gfx) } == 0 && !gfx.is_null() {
+            unsafe {
+                GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
+            }
             let sb_w = scale_px(4, dpi).max(3);
             let sb_x = w - border - scale_px(18, dpi);
             fill_rounded_rect(
@@ -1112,42 +1192,46 @@ unsafe fn render_notices_text_and_scrollbar(
                 sb_w / 2,
                 argb(200, 155, 164, 180),
             );
-            GdipDeleteGraphics(gfx);
+            unsafe {
+                GdipDeleteGraphics(gfx);
+            }
         }
     }
 
     // Bottom button labels
     let font_btn = create_ui_font(scale_px(13, dpi), FW_NORMAL as i32, false);
-    SelectObject(hdc, font_btn as _);
-    SetTextColor(hdc, rgb(238, 240, 245));
-
     let mut back_rc = st.rect_back_btn;
     let back_str = to_wide("← Back");
-    DrawTextW(
-        hdc,
-        back_str.as_ptr(),
-        -1,
-        &mut back_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-
     let mut close_rc = st.rect_close_btn;
     let close_str = to_wide("Close");
-    DrawTextW(
-        hdc,
-        close_str.as_ptr(),
-        -1,
-        &mut close_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 
-    SelectObject(hdc, old_font);
-    DeleteObject(font_hdr as _);
-    DeleteObject(font_body as _);
-    DeleteObject(font_btn as _);
+    unsafe {
+        SelectObject(hdc, font_btn as _);
+        SetTextColor(hdc, rgb(238, 240, 245));
+
+        DrawTextW(
+            hdc,
+            back_str.as_ptr(),
+            -1,
+            &mut back_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        DrawTextW(
+            hdc,
+            close_str.as_ptr(),
+            -1,
+            &mut close_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        SelectObject(hdc, old_font);
+        DeleteObject(font_hdr as _);
+        DeleteObject(font_body as _);
+        DeleteObject(font_btn as _);
+    }
 }
 
-unsafe fn draw_spyvault_button(gfx: *mut GpGraphics, rc: &RECT, radius: i32, hovered: bool) {
+fn draw_spyvault_button(gfx: *mut GpGraphics, rc: &RECT, radius: i32, hovered: bool) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
     let (fill, border) = if hovered {
@@ -1159,21 +1243,23 @@ unsafe fn draw_spyvault_button(gfx: *mut GpGraphics, rc: &RECT, radius: i32, hov
     stroke_rounded_rect(gfx, rc.left, rc.top, w, h, radius, border);
 }
 
-unsafe fn build_rounded_path(x: i32, y: i32, w: i32, h: i32, radius: i32) -> *mut GpPath {
+fn build_rounded_path(x: i32, y: i32, w: i32, h: i32, radius: i32) -> *mut GpPath {
     let mut path: *mut GpPath = core::ptr::null_mut();
-    if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
-        return core::ptr::null_mut();
-    }
     let d = (radius * 2).min(w).min(h).max(2);
-    GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
+    unsafe {
+        if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
+            return core::ptr::null_mut();
+        }
+        GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    }
     path
 }
 
-unsafe fn fill_rounded_rect(
+fn fill_rounded_rect(
     gfx: *mut GpGraphics,
     x: i32,
     y: i32,
@@ -1186,15 +1272,18 @@ unsafe fn fill_rounded_rect(
     if path.is_null() {
         return;
     }
-    let mut brush: *mut core::ffi::c_void = core::ptr::null_mut();
-    if GdipCreateSolidFill(color_argb, &mut brush as *mut _ as *mut _) == 0 && !brush.is_null() {
-        GdipFillPath(gfx, brush as *mut GpBrush, path);
-        GdipDeleteBrush(brush as *mut GpBrush);
+    unsafe {
+        let mut brush: *mut core::ffi::c_void = core::ptr::null_mut();
+        if GdipCreateSolidFill(color_argb, &mut brush as *mut _ as *mut _) == 0 && !brush.is_null()
+        {
+            GdipFillPath(gfx, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        GdipDeletePath(path);
     }
-    GdipDeletePath(path);
 }
 
-unsafe fn stroke_rounded_rect(
+fn stroke_rounded_rect(
     gfx: *mut GpGraphics,
     x: i32,
     y: i32,
@@ -1207,52 +1296,61 @@ unsafe fn stroke_rounded_rect(
     if path.is_null() {
         return;
     }
-    let mut pen: *mut GpPen = core::ptr::null_mut();
-    if GdipCreatePen1(color_argb, 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipDrawPath(gfx, pen, path);
-        GdipDeletePen(pen);
-    }
-    GdipDeletePath(path);
-}
-
-unsafe fn fill_solid_rect(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, color_argb: u32) {
-    let mut brush: *mut core::ffi::c_void = core::ptr::null_mut();
-    if GdipCreateSolidFill(color_argb, &mut brush as *mut _ as *mut _) == 0 && !brush.is_null() {
-        GdipFillRectangleI(gfx, brush as *mut GpBrush, x, y, w, h);
-        GdipDeleteBrush(brush as *mut GpBrush);
+    unsafe {
+        let mut pen: *mut GpPen = core::ptr::null_mut();
+        if GdipCreatePen1(color_argb, 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipDrawPath(gfx, pen, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
     }
 }
 
-unsafe fn stroke_rect_gdi(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: COLORREF) {
-    let pen = CreatePen(PS_SOLID, 1, color);
-    let old = SelectObject(hdc, pen as _);
-    MoveToEx(hdc, left, top, core::ptr::null_mut());
-    LineTo(hdc, right, top);
-    LineTo(hdc, right, bottom);
-    LineTo(hdc, left, bottom);
-    LineTo(hdc, left, top);
-    SelectObject(hdc, old);
-    DeleteObject(pen as _);
+fn fill_solid_rect(gfx: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, color_argb: u32) {
+    unsafe {
+        let mut brush: *mut core::ffi::c_void = core::ptr::null_mut();
+        if GdipCreateSolidFill(color_argb, &mut brush as *mut _ as *mut _) == 0 && !brush.is_null()
+        {
+            GdipFillRectangleI(gfx, brush as *mut GpBrush, x, y, w, h);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
 }
 
-unsafe fn create_ui_font(height_px: i32, weight: i32, underline: bool) -> HFONT {
+fn stroke_rect_gdi(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: COLORREF) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old = SelectObject(hdc, pen as _);
+        MoveToEx(hdc, left, top, core::ptr::null_mut());
+        LineTo(hdc, right, top);
+        LineTo(hdc, right, bottom);
+        LineTo(hdc, left, bottom);
+        LineTo(hdc, left, top);
+        SelectObject(hdc, old);
+        DeleteObject(pen as _);
+    }
+}
+
+fn create_ui_font(height_px: i32, weight: i32, underline: bool) -> HFONT {
     let face = to_wide("Segoe UI");
-    CreateFontW(
-        -height_px,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        if underline { 1 } else { 0 },
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        FF_DONTCARE as u32,
-        face.as_ptr(),
-    )
+    unsafe {
+        CreateFontW(
+            -height_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            if underline { 1 } else { 0 },
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    }
 }
 
 const OUTLINE_OFFSETS: &[(i32, i32)] = &[
@@ -1268,60 +1366,64 @@ const OUTLINE_OFFSETS: &[(i32, i32)] = &[
     (1, 2),
 ];
 
-unsafe fn draw_shadowed_centered_line(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
+fn draw_shadowed_centered_line(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
     let wide = to_wide(text);
-    SetTextColor(hdc, rgb(8, 9, 12));
-    for &(dx, dy) in OUTLINE_OFFSETS {
-        let mut shadow = RECT {
-            left: rc.left + dx,
-            top: rc.top + dy,
-            right: rc.right + dx,
-            bottom: rc.bottom + dy,
-        };
+    unsafe {
+        SetTextColor(hdc, rgb(8, 9, 12));
+        for &(dx, dy) in OUTLINE_OFFSETS {
+            let mut shadow = RECT {
+                left: rc.left + dx,
+                top: rc.top + dy,
+                right: rc.right + dx,
+                bottom: rc.bottom + dy,
+            };
+            DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut shadow,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        SetTextColor(hdc, fg);
         DrawTextW(
             hdc,
             wide.as_ptr(),
             -1,
-            &mut shadow,
+            rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
-    SetTextColor(hdc, fg);
-    DrawTextW(
-        hdc,
-        wide.as_ptr(),
-        -1,
-        rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 }
 
-unsafe fn draw_shadowed_left_line(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
+fn draw_shadowed_left_line(hdc: HDC, text: &str, rc: &mut RECT, fg: COLORREF) {
     let wide = to_wide(text);
-    SetTextColor(hdc, rgb(8, 9, 12));
-    for &(dx, dy) in OUTLINE_OFFSETS {
-        let mut shadow = RECT {
-            left: rc.left + dx,
-            top: rc.top + dy,
-            right: rc.right + dx,
-            bottom: rc.bottom + dy,
-        };
+    unsafe {
+        SetTextColor(hdc, rgb(8, 9, 12));
+        for &(dx, dy) in OUTLINE_OFFSETS {
+            let mut shadow = RECT {
+                left: rc.left + dx,
+                top: rc.top + dy,
+                right: rc.right + dx,
+                bottom: rc.bottom + dy,
+            };
+            DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut shadow,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        SetTextColor(hdc, fg);
         DrawTextW(
             hdc,
             wide.as_ptr(),
             -1,
-            &mut shadow,
+            rc,
             DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
-    SetTextColor(hdc, fg);
-    DrawTextW(
-        hdc,
-        wide.as_ptr(),
-        -1,
-        rc,
-        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 }
 
 fn hit_test_interactive(st: &AboutWindowState, pt: POINT) -> HoverTarget {
@@ -1352,7 +1454,11 @@ fn hit_test_interactive(st: &AboutWindowState, pt: POINT) -> HoverTarget {
 fn open_url_in_default_browser(url: &str) {
     // Delegate via explorer.exe first so opening HTTPS links from an elevated tray daemon
     // always activates inside the user's non-elevated default browser session.
-    if std::process::Command::new("explorer.exe").arg(url).spawn().is_ok() {
+    if std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .is_ok()
+    {
         return;
     }
     let verb = to_wide("open");

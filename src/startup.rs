@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,14 +6,14 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, RegCloseKey,
+    RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_OK,
+    FindWindowW, GetWindowThreadProcessId, MB_ICONINFORMATION, MB_OK, MessageBoxW, PostMessageW,
     WM_CLOSE,
 };
 
@@ -36,7 +36,7 @@ pub fn is_running_as_msix() -> bool {
         if hmod.is_null() {
             return false;
         }
-        let proc = GetProcAddress(hmod, b"GetCurrentPackageFullName\0".as_ptr());
+        let proc = GetProcAddress(hmod, c"GetCurrentPackageFullName".as_ptr().cast::<u8>());
         let Some(func_ptr) = proc else {
             return false;
         };
@@ -52,12 +52,12 @@ pub fn is_running_as_msix() -> bool {
 /// (normalizing `gameshim-live.exe` shadow copies back to `gameshim.exe` when present).
 pub fn canonical_exe_path() -> Result<PathBuf> {
     let cur = std::env::current_exe().context("Failed to query current executable path")?;
-    if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
-        if name.eq_ignore_ascii_case("gameshim-live.exe") {
-            let sibling = cur.with_file_name("gameshim.exe");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
+    if let Some(name) = cur.file_name().and_then(|n| n.to_str())
+        && name.eq_ignore_ascii_case("gameshim-live.exe")
+    {
+        let sibling = cur.with_file_name("gameshim.exe");
+        if sibling.is_file() {
+            return Ok(sibling);
         }
     }
     Ok(cur)
@@ -69,22 +69,21 @@ pub fn canonical_exe_path() -> Result<PathBuf> {
 ///   or installed under `Program Files`
 /// - Alongside `gameshim.exe` when running from a writable portable folder (with `%LOCALAPPDATA%` fallback)
 pub fn resolve_log_file_path() -> PathBuf {
-    if !is_running_as_msix() {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
-                    if repo_root.join("Cargo.toml").is_file() {
-                        return repo_root.join("gameshim.log");
-                    }
-                }
+    if !is_running_as_msix()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if let Some(repo_root) = exe_dir.parent().and_then(Path::parent)
+            && repo_root.join("Cargo.toml").is_file()
+        {
+            return repo_root.join("gameshim.log");
+        }
 
-                let dir_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
-                let in_protected_dir = dir_lower.contains("\\program files")
-                    || dir_lower.contains("\\windowsapps\\");
-                if !in_protected_dir {
-                    return exe_dir.join("gameshim.log");
-                }
-            }
+        let dir_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+        let in_protected_dir =
+            dir_lower.contains("\\program files") || dir_lower.contains("\\windowsapps\\");
+        if !in_protected_dir {
+            return exe_dir.join("gameshim.log");
         }
     }
 
@@ -329,35 +328,34 @@ pub fn uninstall_standalone_installation(
     let cur_exe = std::env::current_exe().context("Failed to locate current executable")?;
 
     // Stage 1: If we are still executing inside the install directory (not %TEMP%), relay to %TEMP% and exit.
-    if relayed_install_dir.is_none() {
-        if let Some(exe_dir) = cur_exe.parent() {
-            let temp_canon = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
-            let dir_canon =
-                std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+    if relayed_install_dir.is_none()
+        && let Some(exe_dir) = cur_exe.parent()
+    {
+        let temp_canon = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+        let dir_canon = std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
 
-            if !dir_canon
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&temp_canon.to_string_lossy())
-            {
-                let temp_exe =
-                    temp_dir.join(format!("gameshim-uninstaller-{}.exe", std::process::id()));
-                std::fs::copy(&cur_exe, &temp_exe).with_context(|| {
-                    format!("Failed to stage uninstaller to {}", temp_exe.display())
-                })?;
+        if !dir_canon
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&temp_canon.to_string_lossy())
+        {
+            let temp_exe =
+                temp_dir.join(format!("gameshim-uninstaller-{}.exe", std::process::id()));
+            std::fs::copy(&cur_exe, &temp_exe).with_context(|| {
+                format!("Failed to stage uninstaller to {}", temp_exe.display())
+            })?;
 
-                let mut cmd = Command::new(&temp_exe);
-                cmd.current_dir(&temp_dir)
-                    .arg("--elevated")
-                    .arg("uninstall")
-                    .arg("--install-dir")
-                    .arg(exe_dir);
-                if quiet {
-                    cmd.arg("--quiet");
-                }
-                cmd.spawn()
-                    .context("Failed to launch staged uninstaller from %TEMP%")?;
-                return Ok(());
+            let mut cmd = Command::new(&temp_exe);
+            cmd.current_dir(&temp_dir)
+                .arg("--elevated")
+                .arg("uninstall")
+                .arg("--install-dir")
+                .arg(exe_dir);
+            if quiet {
+                cmd.arg("--quiet");
             }
+            cmd.spawn()
+                .context("Failed to launch staged uninstaller from %TEMP%")?;
+            return Ok(());
         }
     }
 
@@ -366,8 +364,8 @@ pub fn uninstall_standalone_installation(
     let _ = disable_startup();
 
     if let Some(prog_data) = std::env::var_os("ProgramData") {
-        let lnk = PathBuf::from(prog_data)
-            .join(r"Microsoft\Windows\Start Menu\Programs\GameShim.lnk");
+        let lnk =
+            PathBuf::from(prog_data).join(r"Microsoft\Windows\Start Menu\Programs\GameShim.lnk");
         let _ = std::fs::remove_file(lnk);
     }
 
@@ -403,7 +401,7 @@ pub fn uninstall_standalone_installation(
             if !target_dir.exists() {
                 break;
             }
-            if let Ok(entries) = std::fs::read_dir(&target_dir) {
+            if let Ok(entries) = std::fs::read_dir(target_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
@@ -413,7 +411,7 @@ pub fn uninstall_standalone_installation(
                     }
                 }
             }
-            if std::fs::remove_dir(&target_dir).is_ok() || !target_dir.exists() {
+            if std::fs::remove_dir(target_dir).is_ok() || !target_dir.exists() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(80));
@@ -432,7 +430,14 @@ pub fn uninstall_standalone_installation(
             );
             let _ = Command::new("powershell.exe")
                 .current_dir(&temp_dir)
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cleanup])
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps_cleanup,
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
